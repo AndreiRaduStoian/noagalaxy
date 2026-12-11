@@ -1,0 +1,14 @@
+[project]
+name = "noa-pipeline"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp",
+    "duckdb",
+    "huggingface-hub",
+    "numpy",
+    "polars",
+    "scikit-learn",
+    "stopwordsiso>=0.7.1",
+    "umap-learn>=0.6.0",
+]
