@@ -6,7 +6,7 @@ interface KnobDef {
   min: number;
   max: number;
   step: number;
-  group: "Stars" | "Bloom" | "Tone";
+  group: "Stars" | "Bloom" | "Atmosphere" | "Tone";
 }
 
 const KNOBS: KnobDef[] = [
@@ -17,12 +17,19 @@ const KNOBS: KnobDef[] = [
   { key: "haloStrength", label: "Star halo", min: 0.0, max: 0.8, step: 0.02, group: "Stars" },
   { key: "haloFalloff", label: "Halo tightness", min: 2.5, max: 12.0, step: 0.25, group: "Stars" },
   { key: "coreWhite", label: "Core white mix", min: 0.0, max: 1.0, step: 0.02, group: "Stars" },
+  { key: "spikeStrength", label: "Hero star spikes", min: 0.0, max: 1.0, step: 0.02, group: "Stars" },
 
-  { key: "bloomStrength", label: "Bloom strength", min: 0.0, max: 1.5, step: 0.02, group: "Bloom" },
-  { key: "bloomRadius", label: "Bloom radius", min: 0.3, max: 2.4, step: 0.05, group: "Bloom" },
+  { key: "bloomStrength", label: "Bloom strength", min: 0.0, max: 2.5, step: 0.02, group: "Bloom" },
+  { key: "bloomRadius", label: "Bloom radius", min: 0.3, max: 3.2, step: 0.05, group: "Bloom" },
   { key: "bloomThreshold", label: "Bloom threshold", min: 0.0, max: 1.8, step: 0.02, group: "Bloom" },
   { key: "bloomKnee", label: "Bloom soft knee", min: 0.05, max: 1.0, step: 0.05, group: "Bloom" },
   { key: "bloomCap", label: "Cluster bloom cap", min: 0.3, max: 6.0, step: 0.1, group: "Bloom" },
+
+  { key: "nebulaOpacity", label: "Gas clouds", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
+  { key: "nebulaScale", label: "Cloud scale", min: 0.5, max: 2.2, step: 0.05, group: "Atmosphere" },
+  { key: "skyBrightness", label: "Cosmic sky", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
+  { key: "bgStarsOpacity", label: "Deep-field stars", min: 0.0, max: 2.0, step: 0.05, group: "Atmosphere" },
+  { key: "lineOpacity", label: "Constellation lines", min: 0.0, max: 0.5, step: 0.01, group: "Atmosphere" },
 
   { key: "exposure", label: "Exposure", min: 0.5, max: 2.0, step: 0.05, group: "Tone" },
 ];

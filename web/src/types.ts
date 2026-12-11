@@ -34,26 +34,39 @@ export interface VisualSettings {
   haloStrength: number;
   haloFalloff: number;
   coreWhite: number;
+  spikeStrength: number;
   bloomStrength: number;
   bloomRadius: number;
   bloomThreshold: number;
   bloomKnee: number;
   bloomCap: number;
+  nebulaOpacity: number;
+  nebulaScale: number;
+  skyBrightness: number;
+  bgStarsOpacity: number;
+  lineOpacity: number;
   exposure: number;
 }
 
+// Seeded from nice_blooming_save.json + calibrated atmosphere defaults
 export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
-  sizeScale: 0.9,
+  sizeScale: 1,
   maxPointSize: 20,
-  coreSharpness: 52,
+  coreSharpness: 46,
   coreBrightness: 1.35,
   haloStrength: 0.22,
   haloFalloff: 6.5,
   coreWhite: 0.72,
-  bloomStrength: 0.42,
-  bloomRadius: 1.15,
-  bloomThreshold: 0.68,
-  bloomKnee: 0.45,
-  bloomCap: 1.5,
-  exposure: 1.1,
+  spikeStrength: 0.34,
+  bloomStrength: 1.32,
+  bloomRadius: 2.4,
+  bloomThreshold: 0.24,
+  bloomKnee: 0.75,
+  bloomCap: 2.7,
+  nebulaOpacity: 1.0,
+  nebulaScale: 1.0,
+  skyBrightness: 1.0,
+  bgStarsOpacity: 1.0,
+  lineOpacity: 0.14,
+  exposure: 1,
 };

@@ -6,10 +6,16 @@
   "haloStrength": 0.22,
   "haloFalloff": 6.5,
   "coreWhite": 0.72,
+  "spikeStrength": 0.34,
   "bloomStrength": 1.32,
-  "bloomRadius": 2.4,
+  "bloomRadius": 1.65,
   "bloomThreshold": 0.24,
   "bloomKnee": 0.75,
   "bloomCap": 2.7,
+  "nebulaOpacity": 1.05,
+  "nebulaScale": 1.15,
+  "skyBrightness": 1,
+  "bgStarsOpacity": 1.2,
+  "lineOpacity": 0.14,
   "exposure": 1
 }

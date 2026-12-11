@@ -284,6 +284,7 @@ canvas {
   align-items: center;
   gap: 10px;
   max-width: calc(100vw - 24px);
+  pointer-events: none;
 }
 
 .cluster-drawer {
@@ -362,6 +363,7 @@ canvas {
 }
 
 .control-dock {
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -902,6 +904,8 @@ canvas {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
 }
 
 .debug-group {

@@ -6,8 +6,14 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { MipBloomPass } from "./bloom";
 import { getTopicColor } from "./palette";
 import {
+  BG_STAR_FRAGMENT_SHADER,
+  BG_STAR_VERTEX_SHADER,
+  NEBULA_FRAGMENT_SHADER,
+  NEBULA_VERTEX_SHADER,
   ORIGIN_FRAGMENT_SHADER,
   ORIGIN_VERTEX_SHADER,
+  SKY_FRAGMENT_SHADER,
+  SKY_VERTEX_SHADER,
   STAR_FRAGMENT_SHADER,
   STAR_VERTEX_SHADER,
 } from "./shaders";
@@ -62,28 +68,351 @@ function hash01(n: number): number {
   return x / 4294967295;
 }
 
-function makeCosmicBackdrop(): THREE.CanvasTexture {
-  const size = 512;
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext("2d")!;
-  const grad = ctx.createRadialGradient(
-    size * 0.5,
-    size * 0.48,
-    size * 0.04,
-    size * 0.5,
-    size * 0.5,
-    size * 0.72,
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function buildCosmicSky(): {
+  mesh: THREE.Mesh;
+  uniforms: { uSkyBrightness: { value: number } };
+} {
+  const uniforms = {
+    uSkyBrightness: { value: DEFAULT_VISUAL_SETTINGS.skyBrightness },
+  };
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(1, 36, 24),
+    new THREE.ShaderMaterial({
+      vertexShader: SKY_VERTEX_SHADER,
+      fragmentShader: SKY_FRAGMENT_SHADER,
+      uniforms,
+      side: THREE.BackSide,
+      depthWrite: false,
+      depthTest: false,
+    }),
   );
-  grad.addColorStop(0, "#050914");
-  grad.addColorStop(0.45, "#03050c");
-  grad.addColorStop(1, "#080b18");
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -10;
+  return { mesh, uniforms };
+}
+
+function buildBackgroundStars(pixelRatio: number): {
+  points: THREE.Points;
+  uniforms: {
+    uTime: { value: number };
+    uPixelRatio: { value: number };
+    uBgOpacity: { value: number };
+  };
+} {
+  const rand = mulberry32(133742);
+  const farCount = 3000;
+  const moteCount = 550;
+  const total = farCount + moteCount;
+
+  const pos = new Float32Array(total * 3);
+  const col = new Float32Array(total * 3);
+  const size = new Float32Array(total);
+  const alpha = new Float32Array(total);
+  const seed = new Float32Array(total);
+  const drift = new Float32Array(total);
+
+  const starTints = [
+    new THREE.Color("#b6ceff"),
+    new THREE.Color("#e8eefc"),
+    new THREE.Color("#fff1dc"),
+    new THREE.Color("#ffd7ae"),
+    new THREE.Color("#c8bff0"),
+  ];
+
+  // Tilt matches the Milky Way band in SKY_FRAGMENT_SHADER (~32 deg)
+  const ct = 0.848;
+  const st = 0.53;
+
+  for (let i = 0; i < farCount; i++) {
+    const inBand = i < farCount * 0.48;
+    const lon = rand() * Math.PI * 2;
+    let lat: number;
+    if (inBand) {
+      // Approximate Gaussian latitude concentrated along the galactic band
+      const g = (rand() + rand() + rand() - 1.5) * 0.36;
+      lat = Math.max(-Math.PI * 0.49, Math.min(Math.PI * 0.49, g));
+    } else {
+      lat = Math.asin(rand() * 2 - 1);
+    }
+
+    const r = 300 + rand() * 260;
+    const cosLat = Math.cos(lat);
+    const gx = Math.cos(lon) * cosLat;
+    const gy = Math.sin(lat);
+    const gz = Math.sin(lon) * cosLat;
+
+    // Inverse-tilt into world space so band stars align with the skybox Milky Way
+    pos[i * 3] = gx * r;
+    pos[i * 3 + 1] = (gy * ct + gz * st) * r;
+    pos[i * 3 + 2] = (-gy * st + gz * ct) * r;
+
+    const tint = starTints[Math.floor(rand() * starTints.length)];
+    col[i * 3] = tint.r;
+    col[i * 3 + 1] = tint.g;
+    col[i * 3 + 2] = tint.b;
+
+    const bright = Math.pow(rand(), 3.2);
+    size[i] = 1.0 + bright * 1.9;
+    alpha[i] = 0.08 + bright * 0.32;
+    seed[i] = rand();
+    drift[i] = 0;
+  }
+
+  // Subtle slow-drifting dust motes inside the galactic disc volume
+  for (let j = 0; j < moteCount; j++) {
+    const i = farCount + j;
+    const angle = rand() * Math.PI * 2;
+    const rad = 14 + Math.sqrt(rand()) * 112;
+    const y = (rand() + rand() - 1.0) * 44;
+
+    pos[i * 3] = Math.cos(angle) * rad;
+    pos[i * 3 + 1] = y;
+    pos[i * 3 + 2] = Math.sin(angle) * rad;
+
+    const tint = starTints[Math.floor(rand() * starTints.length)];
+    col[i * 3] = tint.r;
+    col[i * 3 + 1] = tint.g;
+    col[i * 3 + 2] = tint.b;
+
+    size[i] = 1.1 + rand() * 1.1;
+    alpha[i] = 0.08 + rand() * 0.14;
+    seed[i] = rand();
+    drift[i] = 1;
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geom.setAttribute("aColor", new THREE.BufferAttribute(col, 3));
+  geom.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
+  geom.setAttribute("aAlpha", new THREE.BufferAttribute(alpha, 1));
+  geom.setAttribute("aSeed", new THREE.BufferAttribute(seed, 1));
+  geom.setAttribute("aDrift", new THREE.BufferAttribute(drift, 1));
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uPixelRatio: { value: pixelRatio },
+    uBgOpacity: { value: DEFAULT_VISUAL_SETTINGS.bgStarsOpacity },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: BG_STAR_VERTEX_SHADER,
+    fragmentShader: BG_STAR_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const points = new THREE.Points(geom, mat);
+  points.frustumCulled = false;
+  points.renderOrder = -5;
+  return { points, uniforms };
+}
+
+function buildNebulaClouds(data: GalaxyData): {
+  mesh: THREE.Mesh;
+  alphaAttr: THREE.InstancedBufferAttribute;
+  baseAlphas: Float32Array;
+  cloudTopics: Int32Array;
+  uniforms: {
+    uTime: { value: number };
+    uNebulaOpacity: { value: number };
+    uNebulaScale: { value: number };
+  };
+} {
+  const rand = mulberry32(90210);
+  const { positions, stars, clusters } = data;
+
+  const cloudPos: number[] = [];
+  const cloudCol: number[] = [];
+  const cloudAcc: number[] = [];
+  const cloudSize: number[] = [];
+  const cloudAlpha: number[] = [];
+  const cloudSeed: number[] = [];
+  const cloudTopics: number[] = [];
+
+  const primary = new THREE.Color();
+  const accent = new THREE.Color();
+  const hsl = { h: 0, s: 0, l: 0 };
+
+  const pushPuff = (
+    x: number,
+    y: number,
+    z: number,
+    baseHex: string,
+    sz: number,
+    al: number,
+    topicId: number,
+    hueShift: number,
+  ) => {
+    primary.set(baseHex);
+    primary.getHSL(hsl);
+    // Rich astrophotography saturation at restrained luminance so clouds don't wash out stars
+    primary.setHSL(hsl.h, Math.min(1, hsl.s * 1.28 + 0.08), hsl.l * 0.62);
+    accent.setHSL((hsl.h + hueShift + 1) % 1, Math.min(1, hsl.s * 1.35 + 0.12), hsl.l * 0.42);
+
+    cloudPos.push(x, y, z);
+    cloudCol.push(primary.r, primary.g, primary.b);
+    cloudAcc.push(accent.r, accent.g, accent.b);
+    cloudSize.push(sz);
+    cloudAlpha.push(al);
+    cloudSeed.push(rand());
+    cloudTopics.push(topicId);
+  };
+
+  for (const cluster of clusters) {
+    if (cluster.topic_id < 0) continue;
+    const hex = getTopicColor(cluster.topic_id);
+    const hueShift = cluster.topic_id % 2 === 0 ? 0.075 : -0.075;
+
+    const members: { idx: number; dist: number; score: number }[] = [];
+    for (let i = 0; i < stars.length; i++) {
+      if (stars[i].topic_id !== cluster.topic_id) continue;
+      const dx = positions[i * 3] - cluster.x;
+      const dy = positions[i * 3 + 1] - cluster.y;
+      const dz = positions[i * 3 + 2] - cluster.z;
+      members.push({ idx: i, dist: Math.hypot(dx, dy, dz), score: stars[i].topic_score });
+    }
+    if (members.length === 0) continue;
+
+    members.sort((a, b) => a.dist - b.dist);
+    const medianR = members[Math.floor(members.length / 2)].dist;
+    const coreMembers = members.filter((m) => m.dist <= Math.max(medianR * 1.55, 8));
+    const spread = THREE.MathUtils.clamp(medianR, 7, 24);
+
+    // 2 soft atmospheric heart clouds around the constellation centroid
+    for (let c = 0; c < 2; c++) {
+      pushPuff(
+        cluster.x + (rand() - 0.5) * spread * 0.5,
+        cluster.y + (rand() - 0.5) * spread * 0.3,
+        cluster.z + (rand() - 0.5) * spread * 0.5,
+        hex,
+        spread * (1.75 + rand() * 0.65),
+        0.044 + rand() * 0.016,
+        cluster.topic_id,
+        hueShift,
+      );
+    }
+
+    // Sub-cluster filament clouds distributed across member stars via farthest-point picks
+    const subCount = THREE.MathUtils.clamp(Math.round(Math.sqrt(cluster.count) * 0.45), 4, 11);
+    const anchors: number[] = [];
+    const pool = coreMembers.length > 0 ? coreMembers : members;
+    if (pool.length > 0) {
+      anchors.push(pool[0].idx);
+      while (anchors.length < subCount && anchors.length < pool.length) {
+        let bestIdx = -1;
+        let bestMinD2 = -1;
+        // Sample up to 60 candidates per pick for fast, spread-out coverage
+        const stride = Math.max(1, Math.floor(pool.length / 60));
+        for (let p = 0; p < pool.length; p += stride) {
+          const cand = pool[p].idx;
+          const cx = positions[cand * 3];
+          const cy = positions[cand * 3 + 1];
+          const cz = positions[cand * 3 + 2];
+          let minD2 = Infinity;
+          for (const a of anchors) {
+            const dx = cx - positions[a * 3];
+            const dy = cy - positions[a * 3 + 1];
+            const dz = cz - positions[a * 3 + 2];
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < minD2) minD2 = d2;
+          }
+          if (minD2 > bestMinD2) {
+            bestMinD2 = minD2;
+            bestIdx = cand;
+          }
+        }
+        if (bestIdx === -1) break;
+        anchors.push(bestIdx);
+      }
+    }
+
+    for (const idx of anchors) {
+      pushPuff(
+        positions[idx * 3] + (rand() - 0.5) * 4.5,
+        positions[idx * 3 + 1] + (rand() - 0.5) * 3.0,
+        positions[idx * 3 + 2] + (rand() - 0.5) * 4.5,
+        hex,
+        15 + rand() * 19,
+        0.032 + rand() * 0.022,
+        cluster.topic_id,
+        hueShift,
+      );
+    }
+  }
+
+  // Soft warm rose-gold & deep indigo gas wisps cradling the (0, 0, 0) galactic core
+  const coreHexes = ["#d98fa8", "#c99b7d", "#6d74b8"];
+  for (let i = 0; i < 10; i++) {
+    const ang = (i / 10) * Math.PI * 2 + rand() * 0.4;
+    const rad = 5 + rand() * 24;
+    pushPuff(
+      Math.cos(ang) * rad,
+      (rand() - 0.5) * 10,
+      Math.sin(ang) * rad,
+      coreHexes[i % coreHexes.length],
+      26 + rand() * 22,
+      0.026 + rand() * 0.015,
+      -1,
+      0.06,
+    );
+  }
+
+  const plane = new THREE.PlaneGeometry(1, 1);
+  const geom = new THREE.InstancedBufferGeometry();
+  geom.index = plane.index;
+  geom.attributes.position = plane.attributes.position;
+  geom.attributes.uv = plane.attributes.uv;
+  geom.instanceCount = cloudTopics.length;
+
+  const baseAlphas = new Float32Array(cloudAlpha);
+  const alphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(baseAlphas), 1);
+
+  geom.setAttribute("aCloudPos", new THREE.InstancedBufferAttribute(new Float32Array(cloudPos), 3));
+  geom.setAttribute("aCloudColor", new THREE.InstancedBufferAttribute(new Float32Array(cloudCol), 3));
+  geom.setAttribute("aCloudAccent", new THREE.InstancedBufferAttribute(new Float32Array(cloudAcc), 3));
+  geom.setAttribute("aCloudSize", new THREE.InstancedBufferAttribute(new Float32Array(cloudSize), 1));
+  geom.setAttribute("aCloudAlpha", alphaAttr);
+  geom.setAttribute("aCloudSeed", new THREE.InstancedBufferAttribute(new Float32Array(cloudSeed), 1));
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uNebulaOpacity: { value: DEFAULT_VISUAL_SETTINGS.nebulaOpacity },
+    uNebulaScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: NEBULA_VERTEX_SHADER,
+    fragmentShader: NEBULA_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -2;
+
+  return {
+    mesh,
+    alphaAttr,
+    baseAlphas,
+    cloudTopics: new Int32Array(cloudTopics),
+    uniforms,
+  };
 }
 
 function buildConstellationLines(data: GalaxyData): {
@@ -177,13 +506,16 @@ function buildConstellationLines(data: GalaxyData): {
   const mat = new THREE.LineBasicMaterial({
     vertexColors: true,
     transparent: true,
-    opacity: 0.14,
+    opacity: DEFAULT_VISUAL_SETTINGS.lineOpacity,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
 
+  const lines = new THREE.LineSegments(geom, mat);
+  lines.renderOrder = 0;
+
   return {
-    lines: new THREE.LineSegments(geom, mat),
+    lines,
     baseColors,
     vertexTopics: new Int32Array(vertexTopics),
   };
@@ -202,13 +534,12 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   renderer.setPixelRatio(pixelRatio);
   renderer.setSize(width, height);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.1;
+  renderer.toneMappingExposure = DEFAULT_VISUAL_SETTINGS.exposure;
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  scene.background = makeCosmicBackdrop();
 
-  const camera = new THREE.PerspectiveCamera(48, width / height, 0.5, 900);
+  const camera = new THREE.PerspectiveCamera(48, width / height, 0.5, 1200);
   camera.position.copy(INTRO_START_POS);
 
   const composerTarget = new THREE.WebGLRenderTarget(
@@ -243,7 +574,24 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   controls.maxDistance = 280;
   controls.target.copy(OVERVIEW_TARGET);
 
-  // Build single-draw-call starfield
+  // Layer 1: Infinite 3D procedural cosmic skybox (Milky Way + dark dust lanes)
+  const cosmicSky = buildCosmicSky();
+  scene.add(cosmicSky.mesh);
+
+  // Layer 2: Distant deep-field background stars + gentle mid-disc dust motes
+  const bgStars = buildBackgroundStars(pixelRatio);
+  scene.add(bgStars.points);
+
+  // Layer 3: Data-driven domain-warped volumetric constellation gas clouds
+  const nebula = buildNebulaClouds(data);
+  scene.add(nebula.mesh);
+
+  // Layer 4: Constellation MST lines
+  const { lines: constellationLines, baseColors: lineBaseColors, vertexTopics } =
+    buildConstellationLines(data);
+  scene.add(constellationLines);
+
+  // Layer 5: Single-draw-call Noa starfield
   const count = data.stars.length;
   const colors = new Float32Array(count * 3);
   const sizes = new Float32Array(count);
@@ -296,6 +644,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     uHaloStrength: { value: DEFAULT_VISUAL_SETTINGS.haloStrength },
     uHaloFalloff: { value: DEFAULT_VISUAL_SETTINGS.haloFalloff },
     uCoreWhite: { value: DEFAULT_VISUAL_SETTINGS.coreWhite },
+    uSpikeStrength: { value: DEFAULT_VISUAL_SETTINGS.spikeStrength },
   };
 
   const starMat = new THREE.ShaderMaterial({
@@ -308,14 +657,10 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   });
 
   const starPoints = new THREE.Points(starGeom, starMat);
+  starPoints.renderOrder = 2;
   scene.add(starPoints);
 
-  // Constellation MST lines
-  const { lines: constellationLines, baseColors: lineBaseColors, vertexTopics } =
-    buildConstellationLines(data);
-  scene.add(constellationLines);
-
-  // Origin (0, 0, 0) Easter-egg star
+  // Layer 6: Origin (0, 0, 0) Easter-egg star
   const originUniforms = {
     uTime: { value: 0 },
     uScale: { value: 7.5 },
@@ -333,6 +678,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     }),
   );
   originMesh.frustumCulled = false;
+  originMesh.renderOrder = 3;
   scene.add(originMesh);
 
   const originHitSphere = new THREE.Mesh(
@@ -395,7 +741,8 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
 
   const flyToCluster = (cluster: Cluster) => {
     const center = new THREE.Vector3(cluster.x, cluster.y, cluster.z);
-    const outward = center.lengthSq() > 1 ? center.clone().normalize() : new THREE.Vector3(0, 0.3, 1);
+    const outward =
+      center.lengthSq() > 1 ? center.clone().normalize() : new THREE.Vector3(0, 0.3, 1);
     const targetPos = center
       .clone()
       .addScaledVector(outward, 52)
@@ -415,7 +762,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     flyTo(OVERVIEW_POS, OVERVIEW_TARGET, 1400);
   };
 
-  // Picking
+  // Picking (only Origin Star + Noa stars — background stars & nebula clouds are ignored)
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
 
@@ -432,7 +779,6 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     const hits = raycaster.intersectObject(starPoints, false);
     if (hits.length === 0) return null;
 
-    // Prefer visible (non-dimmed) hits, then closest to ray
     let bestIdx = -1;
     let bestScore = Infinity;
     for (const hit of hits) {
@@ -490,6 +836,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     }
     alphaAttr.needsUpdate = true;
 
+    // Emphasize active constellation lines and gently dim others
     const lineColorAttr = constellationLines.geometry.getAttribute("color") as THREE.BufferAttribute;
     const lc = lineColorAttr.array as Float32Array;
     for (let i = 0; i < vertexTopics.length; i++) {
@@ -500,6 +847,19 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
       lc[i * 3 + 2] = lineBaseColors[i * 3 + 2] * mult;
     }
     lineColorAttr.needsUpdate = true;
+
+    // Emphasize active constellation gas clouds and dim unrelated nebulae
+    const na = nebula.alphaAttr.array as Float32Array;
+    for (let i = 0; i < nebula.cloudTopics.length; i++) {
+      const mult =
+        activeTopicId === null
+          ? 1.0
+          : nebula.cloudTopics[i] === activeTopicId
+            ? 1.35
+            : 0.16;
+      na[i] = nebula.baseAlphas[i] * mult;
+    }
+    nebula.alphaAttr.needsUpdate = true;
   };
 
   const setConstellationsVisible = (visible: boolean) => {
@@ -514,12 +874,19 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     starUniforms.uHaloStrength.value = s.haloStrength;
     starUniforms.uHaloFalloff.value = s.haloFalloff;
     starUniforms.uCoreWhite.value = s.coreWhite;
+    starUniforms.uSpikeStrength.value = s.spikeStrength;
 
     bloomPass.strength = s.bloomStrength;
     bloomPass.radius = s.bloomRadius;
     bloomPass.threshold = s.bloomThreshold;
     bloomPass.knee = s.bloomKnee;
     bloomPass.cap = s.bloomCap;
+
+    nebula.uniforms.uNebulaOpacity.value = s.nebulaOpacity;
+    nebula.uniforms.uNebulaScale.value = s.nebulaScale;
+    cosmicSky.uniforms.uSkyBrightness.value = s.skyBrightness;
+    bgStars.uniforms.uBgOpacity.value = s.bgStarsOpacity;
+    (constellationLines.material as THREE.LineBasicMaterial).opacity = s.lineOpacity;
 
     renderer.toneMappingExposure = s.exposure;
   };
@@ -546,7 +913,6 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     }
     if (bestIdx !== -1) return bestIdx;
 
-    // Fallback if all stars in constellation were visited
     for (let i = 0; i < count; i++) {
       if (i === starId) continue;
       if (topicId >= 0 && data.stars[i].topic_id !== topicId) continue;
@@ -565,9 +931,10 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const update = (elapsedSec: number, nowMs: number) => {
     starUniforms.uTime.value = elapsedSec;
     originUniforms.uTime.value = elapsedSec;
+    bgStars.uniforms.uTime.value = elapsedSec;
+    nebula.uniforms.uTime.value = elapsedSec;
     originUniforms.uHovered.value += (originHoveredTarget - originUniforms.uHovered.value) * 0.14;
 
-    // Keep origin star subtly luminous at distance and intimate up close
     const originDist = camera.position.length();
     originUniforms.uScale.value = THREE.MathUtils.clamp(originDist * 0.085, 4.2, 13.5);
 
@@ -597,6 +964,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     composer.setPixelRatio(pr);
     composer.setSize(w, h);
     starUniforms.uPixelRatio.value = pr;
+    bgStars.uniforms.uPixelRatio.value = pr;
   };
 
   return {
