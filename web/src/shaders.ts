@@ -9,47 +9,69 @@ uniform float uTime;
 uniform float uPixelRatio;
 uniform float uHoveredIndex;
 uniform float uSelectedIndex;
+uniform float uSizeScale;
+uniform float uMaxPointSize;
 
 varying vec3 vColor;
 varying float vAlpha;
 varying float vTwinkle;
 varying float vHighlight;
+varying float vPointSize;
 
 void main() {
   float isHovered = 1.0 - step(0.5, abs(aIndex - uHoveredIndex));
   float isSelected = 1.0 - step(0.5, abs(aIndex - uSelectedIndex));
   float highlight = max(isHovered, isSelected);
-  float sizeScale = isSelected > 0.5 ? 2.15 : (isHovered > 0.5 ? 1.65 : 1.0);
+  float selectBoost = isSelected > 0.5 ? 1.85 : (isHovered > 0.5 ? 1.45 : 1.0);
 
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   float dist = max(-mvPosition.z, 1.0);
-  gl_PointSize = clamp(aSize * sizeScale * uPixelRatio * (180.0 / dist), 1.5, 42.0);
+
+  // Softened zoom attenuation so stars stay crisp pinpoints up close
+  float atten = pow(165.0 / dist, 0.78);
+  float rawSize = aSize * uSizeScale * selectBoost * uPixelRatio * atten;
+  float maxPx = uMaxPointSize * uPixelRatio * (highlight > 0.5 ? 1.4 : 1.0);
+  float pointSize = clamp(rawSize, 1.6 * uPixelRatio, maxPx);
+
+  gl_PointSize = pointSize;
   gl_Position = projectionMatrix * mvPosition;
 
   vColor = aColor;
   vAlpha = highlight > 0.5 ? 1.0 : aAlpha;
-  vTwinkle = 0.86 + 0.14 * sin(uTime * 1.4 + aSeed * 6.2831);
+  vTwinkle = 0.88 + 0.12 * sin(uTime * 1.4 + aSeed * 6.2831);
   vHighlight = highlight;
+  vPointSize = pointSize / max(uPixelRatio, 1.0);
 }
 `;
 
 export const STAR_FRAGMENT_SHADER = /* glsl */ `
+uniform float uCoreSharpness;
+uniform float uCoreBrightness;
+uniform float uHaloStrength;
+uniform float uHaloFalloff;
+uniform float uCoreWhite;
+
 varying vec3 vColor;
 varying float vAlpha;
 varying float vTwinkle;
 varying float vHighlight;
+varying float vPointSize;
 
 void main() {
   float r = length(gl_PointCoord - 0.5) * 2.0;
   if (r > 1.0) discard;
 
-  float core = exp(-r * r * 14.0);
-  float halo = exp(-r * 3.4) * 0.55;
-  vec3 col = mix(vColor, vec3(1.0), core * 0.85);
-  float intensity = (core + halo) * vTwinkle * (1.0 + vHighlight * 0.55);
-  float alpha = clamp((core + halo) * vAlpha, 0.0, 1.0);
+  // Preserve visibility on tiny 2px distant stars while keeping close stars razor-sharp
+  float sharpness = mix(10.0, uCoreSharpness, smoothstep(2.0, 6.5, vPointSize));
+  float core = exp(-r * r * sharpness);
 
-  gl_FragColor = vec4(col * intensity, alpha);
+  // Tight colored corona fading smoothly to exact zero before the sprite boundary
+  float corona = exp(-r * uHaloFalloff) * uHaloStrength * smoothstep(1.0, 0.25, r);
+
+  vec3 col = mix(vColor, vec3(1.0), pow(core, 1.6) * uCoreWhite);
+  float energy = (core * uCoreBrightness + corona) * vTwinkle * (1.0 + vHighlight * 0.65);
+
+  gl_FragColor = vec4(col * energy, vAlpha);
 }
 `;
 
@@ -81,14 +103,14 @@ void main() {
   float beat2 = exp(-pow((phase - 0.30) * 18.0, 2.0)) * 0.14;
   float pulse = 1.0 + beat1 + beat2 + 0.05 * sin(uTime * 1.2) + uHovered * 0.28;
 
-  float core = exp(-r * r * 26.0) * 1.35;
-  float innerGlow = exp(-r * 5.2) * 0.62;
-  float halo = exp(-r * 2.8) * 0.36;
+  float core = exp(-r * r * 36.0) * 1.45;
+  float innerGlow = exp(-r * 6.0) * 0.52;
+  float halo = exp(-r * 3.2) * 0.28;
 
   // Delicate 4-point diffraction spikes
-  float spikeH = exp(-abs(uv.y) * 34.0) * exp(-abs(uv.x) * 3.6);
-  float spikeV = exp(-abs(uv.x) * 34.0) * exp(-abs(uv.y) * 3.6);
-  float spikes = (spikeH + spikeV) * (0.38 + uHovered * 0.22);
+  float spikeH = exp(-abs(uv.y) * 38.0) * exp(-abs(uv.x) * 3.8);
+  float spikeV = exp(-abs(uv.x) * 38.0) * exp(-abs(uv.y) * 3.8);
+  float spikes = (spikeH + spikeV) * (0.4 + uHovered * 0.22);
 
   vec3 coreColor = vec3(1.0, 0.839, 0.647);   // #ffd6a5 warm rose-gold
   vec3 haloColor = vec3(1.0, 0.620, 0.733);   // #ff9ebb soft rose

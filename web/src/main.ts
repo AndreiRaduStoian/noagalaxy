@@ -1,4 +1,5 @@
 import "./style.css";
+import { createDebugPanel } from "./debug";
 import { createGalaxyScene, OVERVIEW_POS, OVERVIEW_TARGET } from "./scene";
 import type { Cluster, GalaxyData, PickResult, Star } from "./types";
 import { createPreloader, createUI } from "./ui";
@@ -54,6 +55,8 @@ async function bootstrap(): Promise<void> {
 
   const scene = createGalaxyScene(app, data);
   const canvas = scene.renderer.domElement;
+
+  createDebugPanel(app, (settings) => scene.setVisualSettings(settings));
 
   let activeTopicId: number | null = null;
   let searchQuery = "";

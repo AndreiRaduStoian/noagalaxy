@@ -3,7 +3,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
-import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
+import { MipBloomPass } from "./bloom";
 import { getTopicColor } from "./palette";
 import {
   ORIGIN_FRAGMENT_SHADER,
@@ -11,7 +11,13 @@ import {
   STAR_FRAGMENT_SHADER,
   STAR_VERTEX_SHADER,
 } from "./shaders";
-import type { Cluster, GalaxyData, PickResult } from "./types";
+import {
+  DEFAULT_VISUAL_SETTINGS,
+  type Cluster,
+  type GalaxyData,
+  type PickResult,
+  type VisualSettings,
+} from "./types";
 
 export const OVERVIEW_POS = new THREE.Vector3(0, 62, 168);
 export const OVERVIEW_TARGET = new THREE.Vector3(0, 0, 0);
@@ -45,6 +51,7 @@ export interface GalaxyScene {
   setAutoRotateLocked(locked: boolean): void;
   applyFilter(matchMask: Uint8Array | null, activeTopicId: number | null): void;
   setConstellationsVisible(visible: boolean): void;
+  setVisualSettings(settings: VisualSettings): void;
   findNearestInConstellation(starId: number, visited: Set<number>): number;
 }
 
@@ -204,11 +211,26 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const camera = new THREE.PerspectiveCamera(48, width / height, 0.5, 900);
   camera.position.copy(INTRO_START_POS);
 
-  const composer = new EffectComposer(renderer);
+  const composerTarget = new THREE.WebGLRenderTarget(
+    Math.floor(width * pixelRatio),
+    Math.floor(height * pixelRatio),
+    { type: THREE.HalfFloatType },
+  );
+  const composer = new EffectComposer(renderer, composerTarget);
   composer.setPixelRatio(pixelRatio);
   composer.setSize(width, height);
   composer.addPass(new RenderPass(scene, camera));
-  const bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.38, 0.65, 0.82);
+  const bloomPass = new MipBloomPass(
+    Math.floor(width * pixelRatio),
+    Math.floor(height * pixelRatio),
+    {
+      strength: DEFAULT_VISUAL_SETTINGS.bloomStrength,
+      radius: DEFAULT_VISUAL_SETTINGS.bloomRadius,
+      threshold: DEFAULT_VISUAL_SETTINGS.bloomThreshold,
+      knee: DEFAULT_VISUAL_SETTINGS.bloomKnee,
+      cap: DEFAULT_VISUAL_SETTINGS.bloomCap,
+    },
+  );
   composer.addPass(bloomPass);
   composer.addPass(new OutputPass());
 
@@ -267,6 +289,13 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     uPixelRatio: { value: pixelRatio },
     uHoveredIndex: { value: -1 },
     uSelectedIndex: { value: -1 },
+    uSizeScale: { value: DEFAULT_VISUAL_SETTINGS.sizeScale },
+    uMaxPointSize: { value: DEFAULT_VISUAL_SETTINGS.maxPointSize },
+    uCoreSharpness: { value: DEFAULT_VISUAL_SETTINGS.coreSharpness },
+    uCoreBrightness: { value: DEFAULT_VISUAL_SETTINGS.coreBrightness },
+    uHaloStrength: { value: DEFAULT_VISUAL_SETTINGS.haloStrength },
+    uHaloFalloff: { value: DEFAULT_VISUAL_SETTINGS.haloFalloff },
+    uCoreWhite: { value: DEFAULT_VISUAL_SETTINGS.coreWhite },
   };
 
   const starMat = new THREE.ShaderMaterial({
@@ -477,6 +506,24 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     constellationLines.visible = visible;
   };
 
+  const setVisualSettings = (s: VisualSettings) => {
+    starUniforms.uSizeScale.value = s.sizeScale;
+    starUniforms.uMaxPointSize.value = s.maxPointSize;
+    starUniforms.uCoreSharpness.value = s.coreSharpness;
+    starUniforms.uCoreBrightness.value = s.coreBrightness;
+    starUniforms.uHaloStrength.value = s.haloStrength;
+    starUniforms.uHaloFalloff.value = s.haloFalloff;
+    starUniforms.uCoreWhite.value = s.coreWhite;
+
+    bloomPass.strength = s.bloomStrength;
+    bloomPass.radius = s.bloomRadius;
+    bloomPass.threshold = s.bloomThreshold;
+    bloomPass.knee = s.bloomKnee;
+    bloomPass.cap = s.bloomCap;
+
+    renderer.toneMappingExposure = s.exposure;
+  };
+
   const findNearestInConstellation = (starId: number, visited: Set<number>): number => {
     const topicId = data.stars[starId].topic_id;
     const sx = data.positions[starId * 3];
@@ -549,7 +596,6 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     renderer.setSize(w, h);
     composer.setPixelRatio(pr);
     composer.setSize(w, h);
-    bloomPass.resolution.set(w, h);
     starUniforms.uPixelRatio.value = pr;
   };
 
@@ -572,6 +618,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     setAutoRotateLocked,
     applyFilter,
     setConstellationsVisible,
+    setVisualSettings,
     findNearestInConstellation,
   };
 }

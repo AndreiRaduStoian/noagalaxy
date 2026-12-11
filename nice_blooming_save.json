@@ -1,0 +1,15 @@
+{
+  "sizeScale": 1,
+  "maxPointSize": 20,
+  "coreSharpness": 46,
+  "coreBrightness": 1.35,
+  "haloStrength": 0.22,
+  "haloFalloff": 6.5,
+  "coreWhite": 0.72,
+  "bloomStrength": 1.32,
+  "bloomRadius": 2.4,
+  "bloomThreshold": 0.24,
+  "bloomKnee": 0.75,
+  "bloomCap": 2.7,
+  "exposure": 1
+}
