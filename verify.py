@@ -35,7 +35,7 @@ SCHEMA = ["url", "domain", "title", "snippet", "lang", "date"]
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 BAD_TITLE_RE = re.compile(
     r"(?:"
-    r"just a moment|attention required|checking your browser|ddos-guard|"
+    r"just a moment|attention required|checking your browser|verifying your browser|ddos-guard|"
     r"access denied|403 forbidden|^forbidden$|401 unauthorized|^unauthorized$|"
     r"\b404\b|page not found|file not found|^not found$|(?<!\w)not found$|"
     r"\b502\b|\b503\b|bad gateway|service unavailable|temporarily unavailable|"
@@ -43,7 +43,7 @@ BAD_TITLE_RE = re.compile(
     r"domain is parked|parked domain|sedoparking|hugedomains|afternic|dan\.com|godaddy|"
     r"domain expired|account suspended|site suspended|website expired|"
     r"under construction|coming soon|"
-    r"are you a robot|robot or human|verify you are human|bot verification|"
+    r"are you a robot|robot or human|verify you are human|human verification|bot verification|"
     r"security check|pardon our interruption|^please wait|please wait\.\.\.|enable javascript"
     r")",
     re.IGNORECASE,
