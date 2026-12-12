@@ -46,6 +46,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("input_parquet", type=Path)
     parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--n-neighbors", type=int, default=35)
+    parser.add_argument("--min-dist", type=float, default=0.15)
+    parser.add_argument("--spread", type=float, default=1.5)
     parser.add_argument("--target-weight", type=float, default=0.25)
     parser.add_argument("--squash-y", type=float, default=0.55)
     return parser.parse_args()
@@ -119,9 +122,9 @@ def main() -> None:
     reducer = umap.UMAP(
         n_components=3,
         metric="cosine",
-        n_neighbors=35,
-        min_dist=0.15,
-        spread=1.5,
+        n_neighbors=args.n_neighbors,
+        min_dist=args.min_dist,
+        spread=args.spread,
         target_weight=args.target_weight,
         random_state=42,
     )

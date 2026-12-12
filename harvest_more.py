@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import tempfile
 import threading
 from urllib.parse import urlparse
@@ -16,18 +17,20 @@ import polars as pl
 
 HF_TOKEN = os.environ.get("HF_TOKEN")
 
-TARGET_COUNT = 20_000
+TARGET_COUNT = 50_000
 MAX_PER_DOMAIN = 3
 SNIPPET_LEN = 240
+SAVE_EVERY_NEW_DOMAINS = 3_000
+SCHEMA = ["url", "domain", "lang", "date", "snippet"]
 
 # Untouched 2025 FineWeb dumps (zero overlap with sample/10BT, much lower link rot)
 FINEWEB_DUMPS = [
-    "data/CC-MAIN-2025-26",
-    "data/CC-MAIN-2025-21",
-    "data/CC-MAIN-2025-18",
-    "data/CC-MAIN-2025-13",
-    "data/CC-MAIN-2025-08",
-    "data/CC-MAIN-2025-05",
+    "data/CC-MAIN-2024-51",
+    "data/CC-MAIN-2024-46",
+    "data/CC-MAIN-2024-42",
+    "data/CC-MAIN-2024-38",
+    "data/CC-MAIN-2024-33",
+    "data/CC-MAIN-2024-30",
 ]
 # Optional untouched FineWeb-2 configs (nld_Latn/train already exhausted by harvest.py)
 # e.g. ["fra_Latn", "deu_Latn", "spa_Latn"]
@@ -50,6 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", type=int, default=TARGET_COUNT)
     parser.add_argument("--max-shards", type=int, default=0, help="0 = no limit")
+    parser.add_argument("--save-every-domains", type=int, default=SAVE_EVERY_NEW_DOMAINS)
     parser.add_argument("--dumps", nargs="*", default=FINEWEB_DUMPS)
     parser.add_argument("--langs", nargs="*", default=FINEWEB2_LANGS)
     return parser.parse_args()
@@ -107,10 +111,13 @@ def load_processed_shards() -> set[str]:
     return {line.strip() for line in STATE_PATH.read_text(encoding="utf-8").splitlines() if line.strip()}
 
 
-def record_processed_shard(shard: tuple[str, str]) -> None:
+def record_processed_shards(shards: list[tuple[str, str]]) -> None:
+    if not shards:
+        return
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     with STATE_PATH.open("a", encoding="utf-8") as f:
-        f.write(f"{shard_key(shard)}\n")
+        for shard in shards:
+            f.write(f"{shard_key(shard)}\n")
 
 
 def load_existing_candidates() -> tuple[set[str], Counter[str]]:
@@ -132,8 +139,23 @@ def load_existing_candidates() -> tuple[set[str], Counter[str]]:
 
 def next_out_path() -> Path:
     CANDIDATES_DIR.mkdir(parents=True, exist_ok=True)
-    existing = list(CANDIDATES_DIR.glob("*.parquet"))
-    return CANDIDATES_DIR / f"{len(existing)}_candidates.parquet"
+    next_idx = 0
+    for path in CANDIDATES_DIR.glob("*.parquet"):
+        prefix = path.stem.split("_", 1)[0]
+        if prefix.isdigit():
+            next_idx = max(next_idx, int(prefix) + 1)
+    return CANDIDATES_DIR / f"{next_idx}_candidates.parquet"
+
+
+def save_candidates(rows: list[dict[str, str]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".parquet.tmp")
+    try:
+        pl.DataFrame(rows, schema=SCHEMA).write_parquet(tmp)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def list_shards(
@@ -182,7 +204,6 @@ def start_download(shard: tuple[str, str], tmp_dir: Path) -> Future[Path]:
 
 def main() -> None:
     args = parse_args()
-    out_path = next_out_path()
 
     seen_urls, domain_counts = load_existing_candidates()
     processed = load_processed_shards()
@@ -197,25 +218,80 @@ def main() -> None:
     if not shards:
         raise RuntimeError("No unprocessed Parquet shards left for the configured dumps/langs.")
 
-    print(f"Found {len(shards):,} fresh shards -> will save to {out_path}")
+    first_out_path = next_out_path()
+    if args.save_every_domains > 0:
+        print(
+            f"Found {len(shards):,} fresh shards -> saving to {CANDIDATES_DIR} "
+            f"(starting at {first_out_path.name}, every {args.save_every_domains:,} new domains)"
+        )
+    else:
+        print(f"Found {len(shards):,} fresh shards -> will save to {first_out_path}")
 
     con = duckdb.connect()
     con.execute("SET enable_progress_bar = false;")
 
-    rows: list[dict[str, str]] = []
+    batch_rows: list[dict[str, str]] = []
+    unsaved_shards: list[tuple[str, str]] = []
+    total_collected = 0
+    total_new_domains = 0
+    new_domains_in_batch = 0
+    files_written = 0
     tmp_dir = Path(tempfile.mkdtemp(prefix="noa_shards_"))
 
+    interrupted = False
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def handle_sigint(signum: int, frame: object) -> None:
+        nonlocal interrupted
+        if interrupted:
+            raise KeyboardInterrupt
+        interrupted = True
+        con.interrupt()
+
+    def flush_batch() -> None:
+        nonlocal new_domains_in_batch, files_written
+        if not batch_rows:
+            return
+        out_path = next_out_path()
+        save_candidates(batch_rows, out_path)
+        record_processed_shards(unsaved_shards)
+        unsaved_shards.clear()
+        files_written += 1
+        print(
+            f"Saved {len(batch_rows):,} new candidates "
+            f"({new_domains_in_batch:,} new domains) to {out_path}",
+            flush=True,
+        )
+        batch_rows.clear()
+        new_domains_in_batch = 0
+
+    signal.signal(signal.SIGINT, handle_sigint)
     try:
         pending = start_download(shards[0], tmp_dir)
 
         for i, shard in enumerate(shards):
-            local_path = pending.result()
-            next_pending = start_download(shards[i + 1], tmp_dir) if i + 1 < len(shards) else None
+            local_path: Path | None = None
+            while not interrupted:
+                try:
+                    local_path = pending.result(timeout=0.2)
+                    break
+                except TimeoutError:
+                    continue
+            if interrupted or local_path is None:
+                break
+
+            next_pending = (
+                start_download(shards[i + 1], tmp_dir)
+                if not interrupted and i + 1 < len(shards)
+                else None
+            )
             hit_target = False
             try:
                 cur = con.execute(SHARD_QUERY, [str(local_path)])
-                while batch := cur.fetchmany(1000):
+                while not interrupted and (batch := cur.fetchmany(1000)):
                     for url, text, lang, date in batch:
+                        if interrupted:
+                            break
                         if not url or not text or url in seen_urls:
                             continue
                         domain = extract_domain(url)
@@ -225,9 +301,10 @@ def main() -> None:
                         if not snippet:
                             continue
 
+                        is_new_domain = domain_counts[domain] == 0
                         seen_urls.add(url)
                         domain_counts[domain] += 1
-                        rows.append(
+                        batch_rows.append(
                             {
                                 "url": url,
                                 "domain": domain,
@@ -236,36 +313,66 @@ def main() -> None:
                                 "snippet": snippet,
                             }
                         )
-                        if len(rows) >= args.target:
+                        total_collected += 1
+                        if is_new_domain:
+                            new_domains_in_batch += 1
+                            total_new_domains += 1
+                            if (
+                                args.save_every_domains > 0
+                                and new_domains_in_batch >= args.save_every_domains
+                            ):
+                                flush_batch()
+
+                        if total_collected >= args.target:
                             hit_target = True
                             break
-                    if hit_target:
+                    if hit_target or interrupted:
                         break
             finally:
                 local_path.unlink(missing_ok=True)
 
+            if interrupted:
+                break
+
             if not hit_target:
-                record_processed_shard(shard)
+                unsaved_shards.append(shard)
 
             print(
-                f"Shards: {i + 1}/{len(shards)} | new: {len(rows):,}/{args.target:,} "
+                f"Shards: {i + 1}/{len(shards)} | new: {total_collected:,}/{args.target:,} "
+                f"| new domains: {total_new_domains:,} ({new_domains_in_batch:,} buffered) "
                 f"| total domains: {len(domain_counts):,} | {shard[1]}",
                 flush=True,
             )
             if hit_target or next_pending is None:
                 break
             pending = next_pending
-    except KeyboardInterrupt:
-        print("\nInterrupted — saving candidates collected so far...")
+    except (KeyboardInterrupt, duckdb.InterruptException):
+        interrupted = True
+    except RuntimeError as exc:
+        if not interrupted and "interrupted" not in str(exc).lower():
+            raise
+        interrupted = True
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        if interrupted:
+            print("\nInterrupted — saving remaining candidates collected so far...", flush=True)
+        try:
+            if batch_rows:
+                flush_batch()
+            elif unsaved_shards:
+                record_processed_shards(unsaved_shards)
+                unsaved_shards.clear()
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            con.close()
 
-    if not rows:
+    if total_collected == 0:
         print("No new candidates collected.")
-        return
-
-    pl.DataFrame(rows, schema=["url", "domain", "lang", "date", "snippet"]).write_parquet(out_path)
-    print(f"Wrote {len(rows):,} new candidates to {out_path}")
+    else:
+        print(
+            f"Done: wrote {total_collected:,} new candidates "
+            f"({total_new_domains:,} new domains) across {files_written} file(s)."
+        )
 
 
 if __name__ == "__main__":

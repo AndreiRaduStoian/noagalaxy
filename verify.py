@@ -14,8 +14,11 @@ if not to_verify:
     print("No new candidate files to verify. Exiting.")
     exit(0)
 
-IN_PATH = Path("data/candidates/" + to_verify[0] + "_candidates.parquet")
-OUT_PATH = Path("data/verified/" + to_verify[0] + "_verified.parquet")
+# IN_PATH = Path("data/candidates/" + to_verify[0] + "_candidates.parquet")
+# OUT_PATH = Path("data/verified/" + to_verify[0] + "_verified.parquet")
+IN_PATH = Path("data/candidates/allrows.parquet")
+OUT_PATH = Path("data/verified/allrows_verified.parquet")
+
 
 CONCURRENCY = 100
 MAX_BYTES = 32_768
