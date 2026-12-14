@@ -9,6 +9,7 @@ dependencies = [
     "numpy",
     "polars",
     "scikit-learn",
+    "sentence-transformers>=6.3.0",
     "stopwordsiso>=0.7.1",
     "umap-learn>=0.6.0",
 ]

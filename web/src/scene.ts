@@ -443,13 +443,41 @@ function buildConstellationLines(data: GalaxyData): {
     const medianR = sortedDist[Math.floor(sortedDist.length / 2)];
     const maxR = medianR > 0 ? medianR * 2 : Infinity;
 
-    const top = members
+    const pool = members
       .filter((m) => m.dist <= maxR)
       .sort((a, b) => b.score - a.score)
-      .slice(0, 7)
+      .slice(0, 48)
       .map((m) => m.idx);
 
-    if (top.length < 2) continue;
+    if (pool.length < 2) continue;
+
+    // Pick up to 7 well-spaced bright stars via farthest-point sampling so every
+    // constellation draws readable star-chart lines instead of tiny overlapping knots
+    const top: number[] = [pool[0]];
+    while (top.length < 7 && top.length < pool.length) {
+      let bestIdx = -1;
+      let bestMinD2 = -1;
+      for (const cand of pool) {
+        if (top.includes(cand)) continue;
+        const cx = positions[cand * 3];
+        const cy = positions[cand * 3 + 1];
+        const cz = positions[cand * 3 + 2];
+        let minD2 = Infinity;
+        for (const a of top) {
+          const dx = cx - positions[a * 3];
+          const dy = cy - positions[a * 3 + 1];
+          const dz = cz - positions[a * 3 + 2];
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < minD2) minD2 = d2;
+        }
+        if (minD2 > bestMinD2) {
+          bestMinD2 = minD2;
+          bestIdx = cand;
+        }
+      }
+      if (bestIdx === -1) break;
+      top.push(bestIdx);
+    }
 
     // Prim's MST over up to 7 anchor stars
     const n = top.length;
