@@ -66,6 +66,52 @@ def default_out_dir(input_path: Path) -> Path:
     return Path("data/galaxies") / name
 
 
+def compute_cluster_links(
+    emb: np.ndarray,
+    topic_ids: np.ndarray,
+    tids: list[int],
+    extra_min_sim: float = 0.25,
+) -> dict[int, list[dict]]:
+    """Build a sparse high-D semantic bridge graph (MaxST + strong cross-links)."""
+    k = len(tids)
+    links: dict[int, list[dict]] = {t: [] for t in tids}
+    if k < 2:
+        return links
+
+    centers = np.zeros((k, emb.shape[1]), dtype=np.float32)
+    for i, tid in enumerate(tids):
+        v = emb[topic_ids == tid].mean(axis=0)
+        nrm = float(np.linalg.norm(v))
+        centers[i] = v / nrm if nrm > 0 else v
+
+    sim = centers @ centers.T
+    np.fill_diagonal(sim, -2.0)
+
+    # Prim's Maximum Spanning Tree guarantees every constellation joins its closest kin
+    in_tree = {0}
+    edges: set[tuple[int, int]] = set()
+    while len(in_tree) < k:
+        best_s, best_u, best_v = -2.0, -1, -1
+        for u in in_tree:
+            for v in range(k):
+                if v not in in_tree and sim[u, v] > best_s:
+                    best_s, best_u, best_v = float(sim[u, v]), u, v
+        if best_v < 0:
+            break
+        in_tree.add(best_v)
+        edges.add((min(best_u, best_v), max(best_u, best_v)))
+
+    # Add extra strong semantic links above threshold
+    for u in range(k):
+        for v in range(u + 1, k):
+            if sim[u, v] >= extra_min_sim:
+                edges.add((u, v))
+
+    for u, v in sorted(edges):
+        links[tids[u]].append({"target": tids[v], "similarity": round(float(sim[u, v]), 4)})
+    return links
+
+
 def normalize_coords(raw: np.ndarray, squash_y: float) -> np.ndarray:
     coords = np.asarray(raw, dtype=np.float64)
     coords -= np.median(coords, axis=0)
@@ -134,10 +180,12 @@ def main() -> None:
     ]
     chunks = write_star_chunks(out_dir, stars, args.chunk_size)
 
-    # 3. clusters.json
+    # 3. clusters.json (with sparse 1024-D semantic bridges)
     topic_terms_col = df["topic_terms"].to_list()
+    valid_tids = sorted(int(t) for t in np.unique(topic_ids) if t >= 0)
+    cluster_links = compute_cluster_links(emb, topic_ids, valid_tids)
     clusters = []
-    for tid in sorted(int(t) for t in np.unique(topic_ids) if t >= 0):
+    for tid in valid_tids:
         idx = np.flatnonzero(topic_ids == tid)
         center = np.median(coords[idx], axis=0)
         clusters.append(
@@ -148,10 +196,11 @@ def main() -> None:
                 "x": round(float(center[0]), 4),
                 "y": round(float(center[1]), 4),
                 "z": round(float(center[2]), 4),
+                "links": cluster_links[tid],
             }
         )
     (out_dir / "clusters.json").write_text(
-        json.dumps(clusters, ensure_ascii=False, indent=2),
+        json.dumps(clusters, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 

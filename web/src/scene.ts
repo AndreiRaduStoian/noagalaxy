@@ -6,8 +6,18 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { MipBloomPass } from "./bloom";
 import { getTopicColor } from "./palette";
 import {
+  ASTEROID_FRAGMENT_SHADER,
+  ASTEROID_VERTEX_SHADER,
   BG_STAR_FRAGMENT_SHADER,
   BG_STAR_VERTEX_SHADER,
+  BRIDGE_DUST_FRAGMENT_SHADER,
+  BRIDGE_DUST_VERTEX_SHADER,
+  BRIDGE_FRAGMENT_SHADER,
+  BRIDGE_VERTEX_SHADER,
+  DARK_CLOUD_FRAGMENT_SHADER,
+  DARK_CLOUD_VERTEX_SHADER,
+  FILAMENT_FRAGMENT_SHADER,
+  FILAMENT_VERTEX_SHADER,
   NEBULA_FRAGMENT_SHADER,
   NEBULA_VERTEX_SHADER,
   ORIGIN_FRAGMENT_SHADER,
@@ -53,7 +63,7 @@ export interface GalaxyScene {
   cancelFlight(): void;
   pick(ndcX: number, ndcY: number): PickResult;
   setHovered(result: PickResult): void;
-  setSelectedIndex(index: number): void;
+  setSelectedIndex(index: number, visited?: Set<number>): void;
   setAutoRotateLocked(locked: boolean): void;
   applyFilter(matchMask: Uint8Array | null, activeTopicId: number | null): void;
   setConstellationsVisible(visible: boolean): void;
@@ -415,91 +425,65 @@ function buildNebulaClouds(data: GalaxyData): {
   };
 }
 
-function buildConstellationLines(data: GalaxyData): {
-  lines: THREE.LineSegments;
-  baseColors: Float32Array;
-  vertexTopics: Int32Array;
-} {
-  const { positions, stars, clusters } = data;
-  const linePos: number[] = [];
-  const lineColors: number[] = [];
-  const vertexTopics: number[] = [];
-  const tmpColor = new THREE.Color();
+interface BridgeArc {
+  a: Cluster;
+  b: Cluster;
+  sim: number;
+  weight: number;
+  p0: THREE.Vector3;
+  ctrl: THREE.Vector3;
+  p1: THREE.Vector3;
+  dist: number;
+  colA: THREE.Color;
+  colB: THREE.Color;
+}
 
-  for (const cluster of clusters) {
-    if (cluster.topic_id < 0) continue;
+function evalBezier(arc: BridgeArc, t: number, out: THREE.Vector3): THREE.Vector3 {
+  const u = 1 - t;
+  return out.set(
+    u * u * arc.p0.x + 2 * u * t * arc.ctrl.x + t * t * arc.p1.x,
+    u * u * arc.p0.y + 2 * u * t * arc.ctrl.y + t * t * arc.p1.y,
+    u * u * arc.p0.z + 2 * u * t * arc.ctrl.z + t * t * arc.p1.z,
+  );
+}
 
-    const members: { idx: number; dist: number; score: number }[] = [];
-    for (let i = 0; i < stars.length; i++) {
-      if (stars[i].topic_id !== cluster.topic_id) continue;
-      const dx = positions[i * 3] - cluster.x;
-      const dy = positions[i * 3 + 1] - cluster.y;
-      const dz = positions[i * 3 + 2] - cluster.z;
-      members.push({ idx: i, dist: Math.hypot(dx, dy, dz), score: stars[i].topic_score });
+function computeBridgeArcs(data: GalaxyData): BridgeArc[] {
+  const validClusters = data.clusters.filter((c) => c.topic_id >= 0);
+  const byId = new Map<number, Cluster>(validClusters.map((c) => [c.topic_id, c]));
+
+  const raw: { a: Cluster; b: Cluster; sim: number }[] = [];
+  const seen = new Set<string>();
+  for (const c of validClusters) {
+    if (!c.links) continue;
+    for (const link of c.links) {
+      const other = byId.get(link.target);
+      if (!other || other.topic_id === c.topic_id) continue;
+      const key =
+        c.topic_id < other.topic_id
+          ? `${c.topic_id}:${other.topic_id}`
+          : `${other.topic_id}:${c.topic_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      raw.push({ a: c, b: other, sim: link.similarity });
     }
-    if (members.length < 2) continue;
+  }
 
-    const sortedDist = members.map((m) => m.dist).sort((a, b) => a - b);
-    const medianR = sortedDist[Math.floor(sortedDist.length / 2)];
-    const maxR = medianR > 0 ? medianR * 2 : Infinity;
-
-    const pool = members
-      .filter((m) => m.dist <= maxR)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 48)
-      .map((m) => m.idx);
-
-    if (pool.length < 2) continue;
-
-    // Pick up to 7 well-spaced bright stars via farthest-point sampling so every
-    // constellation draws readable star-chart lines instead of tiny overlapping knots
-    const top: number[] = [pool[0]];
-    while (top.length < 7 && top.length < pool.length) {
-      let bestIdx = -1;
-      let bestMinD2 = -1;
-      for (const cand of pool) {
-        if (top.includes(cand)) continue;
-        const cx = positions[cand * 3];
-        const cy = positions[cand * 3 + 1];
-        const cz = positions[cand * 3 + 2];
-        let minD2 = Infinity;
-        for (const a of top) {
-          const dx = cx - positions[a * 3];
-          const dy = cy - positions[a * 3 + 1];
-          const dz = cz - positions[a * 3 + 2];
-          const d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 < minD2) minD2 = d2;
-        }
-        if (minD2 > bestMinD2) {
-          bestMinD2 = minD2;
-          bestIdx = cand;
-        }
-      }
-      if (bestIdx === -1) break;
-      top.push(bestIdx);
-    }
-
-    // Prim's MST over up to 7 anchor stars
-    const n = top.length;
+  // Graceful fallback for legacy snapshots without precomputed 1024-D links: 3D Prim's MST
+  if (raw.length === 0 && validClusters.length >= 2) {
+    const n = validClusters.length;
     const inTree = new Uint8Array(n);
     inTree[0] = 1;
-    tmpColor.set(getTopicColor(cluster.topic_id));
-
     for (let step = 0; step < n - 1; step++) {
       let bestU = -1;
       let bestV = -1;
       let bestD2 = Infinity;
-
       for (let u = 0; u < n; u++) {
         if (!inTree[u]) continue;
-        const au = top[u] * 3;
+        const ca = validClusters[u];
         for (let v = 0; v < n; v++) {
           if (inTree[v]) continue;
-          const av = top[v] * 3;
-          const dx = positions[au] - positions[av];
-          const dy = positions[au + 1] - positions[av + 1];
-          const dz = positions[au + 2] - positions[av + 2];
-          const d2 = dx * dx + dy * dy + dz * dz;
+          const cb = validClusters[v];
+          const d2 = (ca.x - cb.x) ** 2 + (ca.y - cb.y) ** 2 + (ca.z - cb.z) ** 2;
           if (d2 < bestD2) {
             bestD2 = d2;
             bestU = u;
@@ -507,46 +491,803 @@ function buildConstellationLines(data: GalaxyData): {
           }
         }
       }
-
       if (bestU === -1 || bestV === -1) break;
       inTree[bestV] = 1;
-
-      const iu = top[bestU] * 3;
-      const iv = top[bestV] * 3;
-      linePos.push(
-        positions[iu],
-        positions[iu + 1],
-        positions[iu + 2],
-        positions[iv],
-        positions[iv + 1],
-        positions[iv + 2],
-      );
-      lineColors.push(tmpColor.r, tmpColor.g, tmpColor.b, tmpColor.r, tmpColor.g, tmpColor.b);
-      vertexTopics.push(cluster.topic_id, cluster.topic_id);
+      raw.push({ a: validClusters[bestU], b: validClusters[bestV], sim: 0.32 });
     }
   }
 
-  const baseColors = new Float32Array(lineColors);
-  const geom = new THREE.BufferGeometry();
-  geom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(linePos), 3));
-  geom.setAttribute("color", new THREE.BufferAttribute(new Float32Array(baseColors), 3));
+  const mid = new THREE.Vector3();
+  const lift = new THREE.Vector3();
 
-  const mat = new THREE.LineBasicMaterial({
-    vertexColors: true,
-    transparent: true,
-    opacity: DEFAULT_VISUAL_SETTINGS.lineOpacity,
+  return raw.map(({ a, b, sim }) => {
+    const p0 = new THREE.Vector3(a.x, a.y, a.z);
+    const p1 = new THREE.Vector3(b.x, b.y, b.z);
+    const dist = p0.distanceTo(p1);
+    mid.addVectors(p0, p1).multiplyScalar(0.5);
+
+    // Subtle outward + upward bow so cosmic bridges sweep organically through galactic space
+    lift.copy(mid);
+    if (lift.lengthSq() < 1) lift.set(0, 1, 0);
+    lift.normalize();
+    lift.y += 0.55;
+    lift.normalize();
+    const ctrl = mid.clone().addScaledVector(lift, THREE.MathUtils.clamp(dist * 0.11, 1.8, 12));
+
+    const weight = THREE.MathUtils.clamp((sim - 0.12) / 0.44, 0, 1);
+    return {
+      a,
+      b,
+      sim,
+      weight,
+      p0,
+      ctrl,
+      p1,
+      dist,
+      colA: new THREE.Color(getTopicColor(a.topic_id)),
+      colB: new THREE.Color(getTopicColor(b.topic_id)),
+    };
+  });
+}
+
+interface MacroBridgeLayer {
+  lines: THREE.LineSegments;
+  alphaAttr: THREE.BufferAttribute;
+  baseAlphas: Float32Array;
+  edgeTopicsA: Int32Array;
+  edgeTopicsB: Int32Array;
+  vertsPerEdge: number;
+  uniforms: {
+    uTime: { value: number };
+    uOpacity: { value: number };
+  };
+}
+
+function buildMacroBridges(arcs: BridgeArc[]): MacroBridgeLayer {
+  const SEGMENTS = 24;
+  const vertsPerEdge = SEGMENTS * 2;
+  const totalVerts = arcs.length * vertsPerEdge;
+
+  const pos = new Float32Array(totalVerts * 3);
+  const col = new Float32Array(totalVerts * 3);
+  const tArr = new Float32Array(totalVerts);
+  const baseAlphas = new Float32Array(totalVerts);
+  const alphas = new Float32Array(totalVerts);
+  const edgeTopicsA = new Int32Array(arcs.length);
+  const edgeTopicsB = new Int32Array(arcs.length);
+
+  const curA = new THREE.Vector3();
+  const curB = new THREE.Vector3();
+  const colMix = new THREE.Color();
+
+  let vIdx = 0;
+  for (let e = 0; e < arcs.length; e++) {
+    const arc = arcs[e];
+    edgeTopicsA[e] = arc.a.topic_id;
+    edgeTopicsB[e] = arc.b.topic_id;
+    const edgeAlpha = 0.36 + arc.weight * 0.84;
+
+    for (let s = 0; s < SEGMENTS; s++) {
+      const t0 = s / SEGMENTS;
+      const t1 = (s + 1) / SEGMENTS;
+      evalBezier(arc, t0, curA);
+      evalBezier(arc, t1, curB);
+
+      pos[vIdx * 3] = curA.x;
+      pos[vIdx * 3 + 1] = curA.y;
+      pos[vIdx * 3 + 2] = curA.z;
+      colMix.lerpColors(arc.colA, arc.colB, t0);
+      col[vIdx * 3] = colMix.r;
+      col[vIdx * 3 + 1] = colMix.g;
+      col[vIdx * 3 + 2] = colMix.b;
+      tArr[vIdx] = t0;
+      baseAlphas[vIdx] = edgeAlpha;
+      alphas[vIdx] = edgeAlpha;
+      vIdx++;
+
+      pos[vIdx * 3] = curB.x;
+      pos[vIdx * 3 + 1] = curB.y;
+      pos[vIdx * 3 + 2] = curB.z;
+      colMix.lerpColors(arc.colA, arc.colB, t1);
+      col[vIdx * 3] = colMix.r;
+      col[vIdx * 3 + 1] = colMix.g;
+      col[vIdx * 3 + 2] = colMix.b;
+      tArr[vIdx] = t1;
+      baseAlphas[vIdx] = edgeAlpha;
+      alphas[vIdx] = edgeAlpha;
+      vIdx++;
+    }
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geom.setAttribute("aColor", new THREE.BufferAttribute(col, 3));
+  geom.setAttribute("aT", new THREE.BufferAttribute(tArr, 1));
+  const alphaAttr = new THREE.BufferAttribute(alphas, 1);
+  geom.setAttribute("aAlpha", alphaAttr);
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uOpacity: { value: DEFAULT_VISUAL_SETTINGS.lineOpacity },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: BRIDGE_VERTEX_SHADER,
+    fragmentShader: BRIDGE_FRAGMENT_SHADER,
+    uniforms,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
+    transparent: true,
   });
 
   const lines = new THREE.LineSegments(geom, mat);
+  lines.frustumCulled = false;
   lines.renderOrder = 0;
 
   return {
     lines,
-    baseColors,
-    vertexTopics: new Int32Array(vertexTopics),
+    alphaAttr,
+    baseAlphas,
+    edgeTopicsA,
+    edgeTopicsB,
+    vertsPerEdge,
+    uniforms,
   };
+}
+
+// Ionized nebula gas rivers tracing the 26 curved 1024-D semantic bridges
+function buildBridgeGasClouds(arcs: BridgeArc[]): {
+  mesh: THREE.Mesh;
+  alphaAttr: THREE.InstancedBufferAttribute;
+  baseAlphas: Float32Array;
+  topicsA: Int32Array;
+  topicsB: Int32Array;
+  uniforms: {
+    uTime: { value: number };
+    uNebulaOpacity: { value: number };
+    uNebulaScale: { value: number };
+  };
+} {
+  const rand = mulberry32(42424);
+  const cloudPos: number[] = [];
+  const cloudCol: number[] = [];
+  const cloudAcc: number[] = [];
+  const cloudSize: number[] = [];
+  const cloudAlpha: number[] = [];
+  const cloudSeed: number[] = [];
+  const topicsA: number[] = [];
+  const topicsB: number[] = [];
+
+  const pt = new THREE.Vector3();
+  const primary = new THREE.Color();
+  const accent = new THREE.Color();
+  const hsl = { h: 0, s: 0, l: 0 };
+
+  for (const arc of arcs) {
+    // Stronger semantic bridges form richer, denser gas rivers; long outer bridges still stay visibly connected
+    const puffs = THREE.MathUtils.clamp(Math.round(arc.dist / 5.2) + Math.round(arc.weight * 4), 6, 14);
+    for (let i = 0; i < puffs; i++) {
+      const baseT = 0.1 + ((i + 0.5) / puffs) * 0.8;
+      const t = THREE.MathUtils.clamp(baseT + (rand() - 0.5) * 0.04, 0.07, 0.93);
+      evalBezier(arc, t, pt);
+
+      const jitter = 1.4 + rand() * 2.4;
+      const ang = rand() * Math.PI * 2;
+      pt.x += Math.cos(ang) * jitter;
+      pt.y += (rand() - 0.5) * jitter * 0.6;
+      pt.z += Math.sin(ang) * jitter;
+
+      primary.lerpColors(arc.colA, arc.colB, t);
+      primary.getHSL(hsl);
+      primary.setHSL(hsl.h, Math.min(1, hsl.s * 1.42 + 0.12), hsl.l * 0.52);
+
+      accent.lerpColors(arc.colB, arc.colA, t);
+      accent.getHSL(hsl);
+      accent.setHSL(hsl.h, Math.min(1, hsl.s * 1.35 + 0.1), hsl.l * 0.34);
+
+      const env = Math.sin(t * Math.PI);
+      const sz = THREE.MathUtils.clamp(arc.dist * (0.24 + rand() * 0.15), 11, 27);
+      const al = (0.026 + arc.weight * 0.042) * (0.68 + 0.32 * env);
+
+      cloudPos.push(pt.x, pt.y, pt.z);
+      cloudCol.push(primary.r, primary.g, primary.b);
+      cloudAcc.push(accent.r, accent.g, accent.b);
+      cloudSize.push(sz);
+      cloudAlpha.push(al);
+      cloudSeed.push(rand());
+      topicsA.push(arc.a.topic_id);
+      topicsB.push(arc.b.topic_id);
+    }
+  }
+
+  const baseQuad = new THREE.PlaneGeometry(2, 2);
+  const geom = new THREE.InstancedBufferGeometry();
+  geom.index = baseQuad.index;
+  geom.attributes.position = baseQuad.attributes.position;
+  geom.attributes.uv = baseQuad.attributes.uv;
+  geom.instanceCount = cloudSize.length;
+
+  const baseAlphas = new Float32Array(cloudAlpha);
+  const alphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(baseAlphas), 1);
+
+  geom.setAttribute("aCloudPos", new THREE.InstancedBufferAttribute(new Float32Array(cloudPos), 3));
+  geom.setAttribute("aCloudColor", new THREE.InstancedBufferAttribute(new Float32Array(cloudCol), 3));
+  geom.setAttribute("aCloudAccent", new THREE.InstancedBufferAttribute(new Float32Array(cloudAcc), 3));
+  geom.setAttribute("aCloudSize", new THREE.InstancedBufferAttribute(new Float32Array(cloudSize), 1));
+  geom.setAttribute("aCloudAlpha", alphaAttr);
+  geom.setAttribute("aCloudSeed", new THREE.InstancedBufferAttribute(new Float32Array(cloudSeed), 1));
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uNebulaOpacity: { value: DEFAULT_VISUAL_SETTINGS.bridgeClouds },
+    uNebulaScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: NEBULA_VERTEX_SHADER,
+    fragmentShader: NEBULA_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -2;
+
+  return {
+    mesh,
+    alphaAttr,
+    baseAlphas,
+    topicsA: new Int32Array(topicsA),
+    topicsB: new Int32Array(topicsB),
+    uniforms,
+  };
+}
+
+// Shimmering sub-bloom interstellar dust motes streaming slowly along each semantic bridge
+function buildBridgeDust(
+  arcs: BridgeArc[],
+  pixelRatio: number,
+): {
+  points: THREE.Points;
+  alphaAttr: THREE.BufferAttribute;
+  baseAlphas: Float32Array;
+  topicsA: Int32Array;
+  topicsB: Int32Array;
+  uniforms: {
+    uTime: { value: number };
+    uPixelRatio: { value: number };
+    uDustOpacity: { value: number };
+  };
+} {
+  const rand = mulberry32(7331);
+  const counts = arcs.map((a) => 80 + Math.round(a.weight * 120));
+  const total = counts.reduce((s, n) => s + n, 0);
+
+  const dummyPos = new Float32Array(total * 3);
+  const p0Arr = new Float32Array(total * 3);
+  const ctrlArr = new Float32Array(total * 3);
+  const p1Arr = new Float32Array(total * 3);
+  const offArr = new Float32Array(total * 3);
+  const colAArr = new Float32Array(total * 3);
+  const colBArr = new Float32Array(total * 3);
+  const tArr = new Float32Array(total);
+  const speedArr = new Float32Array(total);
+  const sizeArr = new Float32Array(total);
+  const baseAlphas = new Float32Array(total);
+  const alphas = new Float32Array(total);
+  const topicsA = new Int32Array(total);
+  const topicsB = new Int32Array(total);
+
+  let idx = 0;
+  for (let e = 0; e < arcs.length; e++) {
+    const arc = arcs[e];
+    const n = counts[e];
+    const tubeR = THREE.MathUtils.clamp(arc.dist * 0.11, 2.2, 6.2);
+
+    for (let i = 0; i < n; i++) {
+      // Soft Gaussian-like radial spread around the curved bridge spine
+      const r = (rand() + rand() - 1) * tubeR;
+      const r2 = (rand() + rand() - 1) * tubeR;
+      const ry = (rand() + rand() - 1) * tubeR * 0.55;
+
+      p0Arr[idx * 3] = arc.p0.x;
+      p0Arr[idx * 3 + 1] = arc.p0.y;
+      p0Arr[idx * 3 + 2] = arc.p0.z;
+
+      ctrlArr[idx * 3] = arc.ctrl.x;
+      ctrlArr[idx * 3 + 1] = arc.ctrl.y;
+      ctrlArr[idx * 3 + 2] = arc.ctrl.z;
+
+      p1Arr[idx * 3] = arc.p1.x;
+      p1Arr[idx * 3 + 1] = arc.p1.y;
+      p1Arr[idx * 3 + 2] = arc.p1.z;
+
+      offArr[idx * 3] = r;
+      offArr[idx * 3 + 1] = ry;
+      offArr[idx * 3 + 2] = r2;
+
+      colAArr[idx * 3] = arc.colA.r;
+      colAArr[idx * 3 + 1] = arc.colA.g;
+      colAArr[idx * 3 + 2] = arc.colA.b;
+
+      colBArr[idx * 3] = arc.colB.r;
+      colBArr[idx * 3 + 1] = arc.colB.g;
+      colBArr[idx * 3 + 2] = arc.colB.b;
+
+      tArr[idx] = rand();
+      const dir = rand() < 0.5 ? 1 : -1;
+      speedArr[idx] = dir * (0.0025 + rand() * 0.0045);
+      sizeArr[idx] = 0.85 + rand() * 0.95;
+
+      const al = (0.12 + arc.weight * 0.18) * (0.55 + rand() * 0.45);
+      baseAlphas[idx] = al;
+      alphas[idx] = al;
+      topicsA[idx] = arc.a.topic_id;
+      topicsB[idx] = arc.b.topic_id;
+      idx++;
+    }
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.BufferAttribute(dummyPos, 3));
+  geom.setAttribute("aP0", new THREE.BufferAttribute(p0Arr, 3));
+  geom.setAttribute("aCtrl", new THREE.BufferAttribute(ctrlArr, 3));
+  geom.setAttribute("aP1", new THREE.BufferAttribute(p1Arr, 3));
+  geom.setAttribute("aOffset", new THREE.BufferAttribute(offArr, 3));
+  geom.setAttribute("aColorA", new THREE.BufferAttribute(colAArr, 3));
+  geom.setAttribute("aColorB", new THREE.BufferAttribute(colBArr, 3));
+  geom.setAttribute("aT", new THREE.BufferAttribute(tArr, 1));
+  geom.setAttribute("aSpeed", new THREE.BufferAttribute(speedArr, 1));
+  geom.setAttribute("aSize", new THREE.BufferAttribute(sizeArr, 1));
+  const alphaAttr = new THREE.BufferAttribute(alphas, 1);
+  geom.setAttribute("aAlpha", alphaAttr);
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uPixelRatio: { value: pixelRatio },
+    uDustOpacity: { value: DEFAULT_VISUAL_SETTINGS.bridgeDust },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: BRIDGE_DUST_VERTEX_SHADER,
+    fragmentShader: BRIDGE_DUST_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const points = new THREE.Points(geom, mat);
+  points.frustumCulled = false;
+  points.renderOrder = -1;
+
+  return { points, alphaAttr, baseAlphas, topicsA, topicsB, uniforms };
+}
+
+// Faceted rim-lit silicate asteroid shards tumbling along semantic bridges & sparse outer belt
+function buildAsteroidBelt(arcs: BridgeArc[]): {
+  mesh: THREE.Mesh;
+  alphaAttr: THREE.InstancedBufferAttribute;
+  baseAlphas: Float32Array;
+  topicsA: Int32Array;
+  topicsB: Int32Array;
+  uniforms: {
+    uTime: { value: number };
+    uAsteroidOpacity: { value: number };
+  };
+} {
+  const rand = mulberry32(6161);
+
+  // Build one craggy multi-faceted silicate rock geometry (80 triangles, organic silhouette)
+  const baseRock = new THREE.IcosahedronGeometry(1, 1);
+  const posAttr = baseRock.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    // Smooth two-octave directional perturbation so shared corners stay watertight
+    const n1 = Math.sin(x * 3.1 + y * 2.7 - z * 2.3) * 0.22;
+    const n2 = Math.cos(x * 6.7 - y * 5.3 + z * 6.1) * 0.12;
+    const h = Math.sin(x * 12.9898 + y * 78.233 + z * 37.719) * 43758.5453;
+    const micro = ((h - Math.floor(h)) - 0.5) * 0.14;
+    const f = 0.82 + n1 + n2 + micro;
+    posAttr.setXYZ(i, x * f, y * f, z * f);
+  }
+  const facetedRock = baseRock.toNonIndexed();
+  facetedRock.computeVertexNormals();
+  baseRock.dispose();
+
+  const astPos: number[] = [];
+  const astScale: number[] = [];
+  const astRot: number[] = [];
+  const astTint: number[] = [];
+  const astAlpha: number[] = [];
+  const topicsA: number[] = [];
+  const topicsB: number[] = [];
+
+  const pt = new THREE.Vector3();
+  const tint = new THREE.Color();
+
+  const pushRock = (
+    x: number,
+    y: number,
+    z: number,
+    rad: number,
+    color: THREE.Color,
+    alpha: number,
+    tA: number,
+    tB: number,
+  ) => {
+    astPos.push(x, y, z);
+    // Elongated / irregular rocky shard proportions
+    astScale.push(
+      rad * (0.65 + rand() * 0.85),
+      rad * (0.45 + rand() * 0.65),
+      rad * (0.65 + rand() * 0.85),
+    );
+    const ax = rand() * 2 - 1;
+    const ay = rand() * 2 - 1;
+    const az = rand() * 2 - 1;
+    astRot.push(ax, ay, az, rand());
+    astTint.push(color.r, color.g, color.b);
+    astAlpha.push(alpha);
+    topicsA.push(tA);
+    topicsB.push(tB);
+  };
+
+  // Debris streams drifting along the 26 curved semantic bridges (kept delicate in scale)
+  for (const arc of arcs) {
+    const nRocks = 8 + Math.round(arc.weight * 14);
+    const spread = THREE.MathUtils.clamp(arc.dist * 0.15, 2.8, 7.8);
+    for (let i = 0; i < nRocks; i++) {
+      const t = 0.16 + rand() * 0.68;
+      evalBezier(arc, t, pt);
+      pt.x += (rand() + rand() - 1) * spread;
+      pt.y += (rand() + rand() - 1) * spread * 0.55;
+      pt.z += (rand() + rand() - 1) * spread;
+
+      tint.lerpColors(arc.colA, arc.colB, t);
+      const rad = 0.065 + Math.pow(rand(), 2.0) * 0.16;
+      pushRock(pt.x, pt.y, pt.z, rad, tint, 0.72 + rand() * 0.25, arc.a.topic_id, arc.b.topic_id);
+    }
+  }
+
+  // Sparse outer asteroid belt ringing the galactic rim for rich depth parallax
+  const outerTint = new THREE.Color("#9ab0d4");
+  for (let i = 0; i < 120; i++) {
+    const ang = rand() * Math.PI * 2;
+    const r = 84 + rand() * 54;
+    const y = (rand() + rand() - 1) * 24;
+    const rad = 0.09 + Math.pow(rand(), 1.8) * 0.2;
+    pushRock(Math.cos(ang) * r, y, Math.sin(ang) * r, rad, outerTint, 0.62 + rand() * 0.28, -1, -1);
+  }
+
+  const geom = new THREE.InstancedBufferGeometry();
+  geom.attributes.position = facetedRock.attributes.position;
+  geom.attributes.normal = facetedRock.attributes.normal;
+  geom.instanceCount = astAlpha.length;
+
+  const baseAlphas = new Float32Array(astAlpha);
+  const alphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(baseAlphas), 1);
+
+  geom.setAttribute("aAstPos", new THREE.InstancedBufferAttribute(new Float32Array(astPos), 3));
+  geom.setAttribute("aAstScale", new THREE.InstancedBufferAttribute(new Float32Array(astScale), 3));
+  geom.setAttribute("aAstRot", new THREE.InstancedBufferAttribute(new Float32Array(astRot), 4));
+  geom.setAttribute("aAstTint", new THREE.InstancedBufferAttribute(new Float32Array(astTint), 3));
+  geom.setAttribute("aAstAlpha", alphaAttr);
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uAsteroidOpacity: { value: DEFAULT_VISUAL_SETTINGS.asteroids },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: ASTEROID_VERTEX_SHADER,
+    fragmentShader: ASTEROID_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.NormalBlending,
+    depthTest: true,
+    depthWrite: true,
+    transparent: true,
+  });
+
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -1;
+
+  return {
+    mesh,
+    alphaAttr,
+    baseAlphas,
+    topicsA: new Int32Array(topicsA),
+    topicsB: new Int32Array(topicsB),
+    uniforms,
+  };
+}
+
+// Dark molecular absorption clouds (Horsehead / Coal Sack rifts carving contrast into glowing gas)
+function buildDarkDustClouds(
+  data: GalaxyData,
+  arcs: BridgeArc[],
+): {
+  mesh: THREE.Mesh;
+  uniforms: {
+    uTime: { value: number };
+    uDarkOpacity: { value: number };
+    uNebulaScale: { value: number };
+  };
+} {
+  const rand = mulberry32(31415);
+  const cloudPos: number[] = [];
+  const cloudRim: number[] = [];
+  const cloudSize: number[] = [];
+  const cloudAlpha: number[] = [];
+  const cloudSeed: number[] = [];
+
+  const pt = new THREE.Vector3();
+  const rim = new THREE.Color();
+
+  const pushDark = (x: number, y: number, z: number, sz: number, al: number, color: THREE.Color) => {
+    cloudPos.push(x, y, z);
+    cloudRim.push(color.r, color.g, color.b);
+    cloudSize.push(sz);
+    cloudAlpha.push(al);
+    cloudSeed.push(rand());
+  };
+
+  // 1. Dark dust lanes weaving along the flanks of constellation nebulae for dramatic relief
+  for (const c of data.clusters) {
+    if (c.topic_id < 0) continue;
+    rim.set(getTopicColor(c.topic_id));
+    const count = 2;
+    for (let i = 0; i < count; i++) {
+      const ang = rand() * Math.PI * 2;
+      const offset = 5.5 + rand() * 10.5;
+      pushDark(
+        c.x + Math.cos(ang) * offset,
+        c.y + (rand() - 0.5) * 6.5,
+        c.z + Math.sin(ang) * offset,
+        11 + rand() * 11,
+        0.48 + rand() * 0.22,
+        rim,
+      );
+    }
+  }
+
+  // 2. Dark molecular filaments flanking the stronger semantic bridges
+  for (const arc of arcs) {
+    if (arc.weight < 0.22) continue;
+    const count = arc.weight > 0.55 ? 2 : 1;
+    for (let i = 0; i < count; i++) {
+      const t = 0.25 + rand() * 0.5;
+      evalBezier(arc, t, pt);
+      const side = (rand() < 0.5 ? 1 : -1) * (4.5 + rand() * 5.5);
+      const ang = rand() * Math.PI * 2;
+      rim.lerpColors(arc.colA, arc.colB, t);
+      pushDark(
+        pt.x + Math.cos(ang) * side,
+        pt.y + (rand() - 0.5) * 5.5,
+        pt.z + Math.sin(ang) * side,
+        12 + rand() * 12,
+        0.52 + rand() * 0.2,
+        rim,
+      );
+    }
+  }
+
+  // 3. Broad deep-space dark dust rifts drifting across the galactic mid-plane
+  const neutralRim = new THREE.Color("#5a6c94");
+  for (let i = 0; i < 24; i++) {
+    const ang = rand() * Math.PI * 2;
+    const r = 16 + Math.sqrt(rand()) * 78;
+    const y = (rand() + rand() - 1) * 18;
+    pushDark(
+      Math.cos(ang) * r,
+      y,
+      Math.sin(ang) * r,
+      18 + rand() * 18,
+      0.42 + rand() * 0.22,
+      neutralRim,
+    );
+  }
+
+  const baseQuad = new THREE.PlaneGeometry(2, 2);
+  const geom = new THREE.InstancedBufferGeometry();
+  geom.index = baseQuad.index;
+  geom.attributes.position = baseQuad.attributes.position;
+  geom.attributes.uv = baseQuad.attributes.uv;
+  geom.instanceCount = cloudSize.length;
+
+  geom.setAttribute("aCloudPos", new THREE.InstancedBufferAttribute(new Float32Array(cloudPos), 3));
+  geom.setAttribute("aCloudRim", new THREE.InstancedBufferAttribute(new Float32Array(cloudRim), 3));
+  geom.setAttribute("aCloudSize", new THREE.InstancedBufferAttribute(new Float32Array(cloudSize), 1));
+  geom.setAttribute("aCloudAlpha", new THREE.InstancedBufferAttribute(new Float32Array(cloudAlpha), 1));
+  geom.setAttribute("aCloudSeed", new THREE.InstancedBufferAttribute(new Float32Array(cloudSeed), 1));
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uDarkOpacity: { value: DEFAULT_VISUAL_SETTINGS.darkClouds },
+    uNebulaScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: DARK_CLOUD_VERTEX_SHADER,
+    fragmentShader: DARK_CLOUD_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.NormalBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -1;
+
+  return { mesh, uniforms };
+}
+
+interface StarFilamentLayer {
+  lines: THREE.LineSegments;
+  uniforms: {
+    uTime: { value: number };
+    uFade: { value: number };
+  };
+  updateGeometry(starId: number, neighbors: number[], trail: number[]): void;
+}
+
+function buildStarFilaments(data: GalaxyData): StarFilamentLayer {
+  const MAX_NEIGHBORS = 6;
+  const NEIGHBOR_SEGS = 16;
+  const MAX_TRAIL_SEGS = 8;
+  const TRAIL_SEGS = 12;
+  const maxVerts = MAX_NEIGHBORS * NEIGHBOR_SEGS * 2 + MAX_TRAIL_SEGS * TRAIL_SEGS * 2;
+
+  const pos = new Float32Array(maxVerts * 3);
+  const col = new Float32Array(maxVerts * 3);
+  const tArr = new Float32Array(maxVerts);
+  const alphaArr = new Float32Array(maxVerts);
+  const kindArr = new Float32Array(maxVerts);
+
+  const posAttr = new THREE.BufferAttribute(pos, 3);
+  const colAttr = new THREE.BufferAttribute(col, 3);
+  const tAttr = new THREE.BufferAttribute(tArr, 1);
+  const alphaAttr = new THREE.BufferAttribute(alphaArr, 1);
+  const kindAttr = new THREE.BufferAttribute(kindArr, 1);
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", posAttr);
+  geom.setAttribute("aColor", colAttr);
+  geom.setAttribute("aT", tAttr);
+  geom.setAttribute("aAlpha", alphaAttr);
+  geom.setAttribute("aKind", kindAttr);
+  geom.setDrawRange(0, 0);
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uFade: { value: 0 },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: FILAMENT_VERTEX_SHADER,
+    fragmentShader: FILAMENT_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const lines = new THREE.LineSegments(geom, mat);
+  lines.frustumCulled = false;
+  lines.visible = false;
+  lines.renderOrder = 1;
+
+  const p0 = new THREE.Vector3();
+  const p1 = new THREE.Vector3();
+  const ctrl = new THREE.Vector3();
+  const delta = new THREE.Vector3();
+  const perp = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const c0 = new THREE.Color();
+  const c1 = new THREE.Color();
+  const cMix = new THREE.Color();
+  const white = new THREE.Color(0xffffff);
+  const trailColor = new THREE.Color("#f5e2c4");
+
+  const writeArc = (
+    vStart: number,
+    aIdx: number,
+    bIdx: number,
+    segs: number,
+    colorA: THREE.Color,
+    colorB: THREE.Color,
+    alpha: number,
+    kind: number,
+    bowScale: number,
+  ): number => {
+    p0.set(data.positions[aIdx * 3], data.positions[aIdx * 3 + 1], data.positions[aIdx * 3 + 2]);
+    p1.set(data.positions[bIdx * 3], data.positions[bIdx * 3 + 1], data.positions[bIdx * 3 + 2]);
+    delta.subVectors(p1, p0);
+    const dist = delta.length();
+    perp.crossVectors(delta, up);
+    if (perp.lengthSq() < 1e-4) perp.set(1, 0, 0);
+    perp.normalize();
+    perp.y += 0.35;
+    perp.normalize();
+
+    const bow = Math.min(dist * bowScale, 1.8);
+    ctrl.addVectors(p0, p1).multiplyScalar(0.5).addScaledVector(perp, bow);
+
+    let v = vStart;
+    for (let s = 0; s < segs; s++) {
+      const t0 = s / segs;
+      const t1 = (s + 1) / segs;
+      const u0 = 1 - t0;
+      const u1 = 1 - t1;
+
+      pos[v * 3] = u0 * u0 * p0.x + 2 * u0 * t0 * ctrl.x + t0 * t0 * p1.x;
+      pos[v * 3 + 1] = u0 * u0 * p0.y + 2 * u0 * t0 * ctrl.y + t0 * t0 * p1.y;
+      pos[v * 3 + 2] = u0 * u0 * p0.z + 2 * u0 * t0 * ctrl.z + t0 * t0 * p1.z;
+      cMix.lerpColors(colorA, colorB, t0);
+      col[v * 3] = cMix.r;
+      col[v * 3 + 1] = cMix.g;
+      col[v * 3 + 2] = cMix.b;
+      tArr[v] = t0;
+      alphaArr[v] = alpha;
+      kindArr[v] = kind;
+      v++;
+
+      pos[v * 3] = u1 * u1 * p0.x + 2 * u1 * t1 * ctrl.x + t1 * t1 * p1.x;
+      pos[v * 3 + 1] = u1 * u1 * p0.y + 2 * u1 * t1 * ctrl.y + t1 * t1 * p1.y;
+      pos[v * 3 + 2] = u1 * u1 * p0.z + 2 * u1 * t1 * ctrl.z + t1 * t1 * p1.z;
+      cMix.lerpColors(colorA, colorB, t1);
+      col[v * 3] = cMix.r;
+      col[v * 3 + 1] = cMix.g;
+      col[v * 3 + 2] = cMix.b;
+      tArr[v] = t1;
+      alphaArr[v] = alpha;
+      kindArr[v] = kind;
+      v++;
+    }
+    return v;
+  };
+
+  const updateGeometry = (starId: number, neighbors: number[], trail: number[]) => {
+    let v = 0;
+    const baseHex = getTopicColor(data.stars[starId].topic_id);
+    c0.set(baseHex).lerp(white, 0.35);
+
+    const nCount = Math.min(neighbors.length, MAX_NEIGHBORS);
+    for (let i = 0; i < nCount; i++) {
+      const nb = neighbors[i];
+      c1.set(getTopicColor(data.stars[nb].topic_id));
+      // Filament #0 leads to the primary "Next nearby star" target — brightest
+      const alpha = i === 0 ? 0.84 : Math.max(0.32, 0.62 - (i - 1) * 0.075);
+      v = writeArc(v, starId, nb, NEIGHBOR_SEGS, c0, c1, alpha, 0, 0.09);
+    }
+
+    // Subtle exploration breadcrumb trail connecting previously stepped stars
+    const segCount = Math.min(Math.max(0, trail.length - 1), MAX_TRAIL_SEGS);
+    const startOffset = trail.length - 1 - segCount;
+    for (let i = 0; i < segCount; i++) {
+      const a = trail[startOffset + i];
+      const b = trail[startOffset + i + 1];
+      const recency = (i + 1) / segCount;
+      const alpha = 0.22 + recency * 0.38;
+      v = writeArc(v, a, b, TRAIL_SEGS, trailColor, trailColor, alpha, 1, 0.07);
+    }
+
+    geom.setDrawRange(0, v);
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    tAttr.needsUpdate = true;
+    alphaAttr.needsUpdate = true;
+    kindAttr.needsUpdate = true;
+  };
+
+  return { lines, uniforms, updateGeometry };
 }
 
 export function createGalaxyScene(container: HTMLElement, data: GalaxyData): GalaxyScene {
@@ -610,14 +1351,30 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const bgStars = buildBackgroundStars(pixelRatio);
   scene.add(bgStars.points);
 
-  // Layer 3: Data-driven domain-warped volumetric constellation gas clouds
+  // Layer 3: Constellation gas clouds + cosmic bridge rivers + dark molecular dust clouds + asteroids
+  const bridgeArcs = computeBridgeArcs(data);
+
   const nebula = buildNebulaClouds(data);
   scene.add(nebula.mesh);
 
-  // Layer 4: Constellation MST lines
-  const { lines: constellationLines, baseColors: lineBaseColors, vertexTopics } =
-    buildConstellationLines(data);
-  scene.add(constellationLines);
+  const bridgeGas = buildBridgeGasClouds(bridgeArcs);
+  scene.add(bridgeGas.mesh);
+
+  const darkClouds = buildDarkDustClouds(data, bridgeArcs);
+  scene.add(darkClouds.mesh);
+
+  const bridgeDust = buildBridgeDust(bridgeArcs, pixelRatio);
+  scene.add(bridgeDust.points);
+
+  const asteroids = buildAsteroidBelt(bridgeArcs);
+  scene.add(asteroids.mesh);
+
+  // Layer 4: Optional drawn bridge lines (0 by default) + interactive star filaments on selection
+  const bridges = buildMacroBridges(bridgeArcs);
+  scene.add(bridges.lines);
+
+  const filaments = buildStarFilaments(data);
+  scene.add(filaments.lines);
 
   // Layer 5: Single-draw-call Noa starfield
   const count = data.stars.length;
@@ -628,6 +1385,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const seeds = new Float32Array(count);
   const indices = new Float32Array(count);
   const tmpColor = new THREE.Color();
+  const starHsl = { h: 0, s: 0, l: 0 };
 
   for (let i = 0; i < count; i++) {
     const star = data.stars[i];
@@ -636,17 +1394,22 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     indices[i] = i;
 
     tmpColor.set(getTopicColor(star.topic_id));
+    if (star.topic_id >= 0) {
+      // Slightly enrich chroma so dense additive star clusters keep vibrant hues under ACESFilmic
+      tmpColor.getHSL(starHsl);
+      tmpColor.setHSL(starHsl.h, Math.min(1, starHsl.s * 1.24 + 0.06), starHsl.l * 0.94);
+    }
     colors[i * 3] = tmpColor.r;
     colors[i * 3 + 1] = tmpColor.g;
     colors[i * 3 + 2] = tmpColor.b;
 
     if (star.topic_id === -1) {
-      sizes[i] = 2.2 + seed * 1.3;
-      baseAlphas[i] = 0.32;
+      sizes[i] = 2.0 + seed * 1.2;
+      baseAlphas[i] = 0.26;
     } else {
       const score = Math.min(1, Math.max(0, star.topic_score));
-      sizes[i] = 3.5 + score * 5.5;
-      baseAlphas[i] = 0.7 + score * 0.3;
+      sizes[i] = 3.2 + score * 5.0;
+      baseAlphas[i] = 0.62 + score * 0.34;
     }
     alphas[i] = baseAlphas[i];
   }
@@ -721,6 +1484,12 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   let resumeTimer: number | null = null;
   let originHoveredTarget = 0;
   let currentMatchMask: Uint8Array | null = null;
+  let baseLineOpacity = DEFAULT_VISUAL_SETTINGS.lineOpacity;
+  let selectedIdx = -1;
+  let activeNeighbors: number[] = [];
+  let starTrail: number[] = [];
+  let filamentFadeTarget = 0;
+  let bridgeDimFactor = 1;
 
   const pauseAutoRotateTemporarily = () => {
     controls.autoRotate = false;
@@ -835,8 +1604,118 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     }
   };
 
-  const setSelectedIndex = (index: number) => {
+  const findNearestNeighbors = (
+    starId: number,
+    k: number,
+    visited?: Set<number>,
+  ): number[] => {
+    const topicId = data.stars[starId].topic_id;
+    const sx = data.positions[starId * 3];
+    const sy = data.positions[starId * 3 + 1];
+    const sz = data.positions[starId * 3 + 2];
+
+    // Keep top-k closest indices via tiny insertion list (k = 6 -> near-zero GC)
+    const unvisIdx: number[] = [];
+    const unvisD2: number[] = [];
+    const visIdx: number[] = [];
+    const visD2: number[] = [];
+
+    const insert = (idxs: number[], dists: number[], id: number, d2: number, cap: number) => {
+      if (idxs.length >= cap && d2 >= dists[idxs.length - 1]) return;
+      let pos = idxs.length;
+      while (pos > 0 && d2 < dists[pos - 1]) pos--;
+      idxs.splice(pos, 0, id);
+      dists.splice(pos, 0, d2);
+      if (idxs.length > cap) {
+        idxs.pop();
+        dists.pop();
+      }
+    };
+
+    const runPass = (restrictTopic: boolean, respectMask: boolean, minDistSq: number) => {
+      for (let i = 0; i < count; i++) {
+        if (i === starId) continue;
+        if (restrictTopic && topicId >= 0 && data.stars[i].topic_id !== topicId) continue;
+        if (respectMask && currentMatchMask !== null && currentMatchMask[i] === 0) continue;
+        const dx = data.positions[i * 3] - sx;
+        const dy = data.positions[i * 3 + 1] - sy;
+        const dz = data.positions[i * 3 + 2] - sz;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < minDistSq) continue;
+        if (visited?.has(i)) {
+          insert(visIdx, visD2, i, d2, k);
+        } else {
+          insert(unvisIdx, unvisD2, i, d2, k);
+        }
+      }
+    };
+
+    // Prefer distinct neighbors >= 1.5 units away so filaments form readable star-chart spans
+    runPass(true, true, 2.25);
+    if (unvisIdx.length + visIdx.length < k) {
+      unvisIdx.length = 0;
+      unvisD2.length = 0;
+      visIdx.length = 0;
+      visD2.length = 0;
+      runPass(true, true, 0);
+    }
+    if (unvisIdx.length + visIdx.length < k && currentMatchMask !== null) {
+      unvisIdx.length = 0;
+      unvisD2.length = 0;
+      visIdx.length = 0;
+      visD2.length = 0;
+      runPass(true, false, 0);
+    }
+    if (unvisIdx.length + visIdx.length < k && topicId >= 0) {
+      unvisIdx.length = 0;
+      unvisD2.length = 0;
+      visIdx.length = 0;
+      visD2.length = 0;
+      runPass(false, false, 0);
+    }
+
+    // Slot #0 is always the nearest unvisited star so Filament #0 matches "Next nearby star"
+    const result: number[] = [];
+    if (unvisIdx.length > 0) result.push(unvisIdx[0]);
+
+    // Merge remaining unvisited + visited by spatial closeness
+    let u = unvisIdx.length > 0 ? 1 : 0;
+    let v = 0;
+    while (result.length < k && (u < unvisIdx.length || v < visIdx.length)) {
+      if (v >= visIdx.length || (u < unvisIdx.length && unvisD2[u] <= visD2[v])) {
+        result.push(unvisIdx[u++]);
+      } else {
+        result.push(visIdx[v++]);
+      }
+    }
+    return result;
+  };
+
+  const setSelectedIndex = (index: number, visited?: Set<number>) => {
     starUniforms.uSelectedIndex.value = index;
+    if (index < 0 || index >= count) {
+      selectedIdx = -1;
+      activeNeighbors = [];
+      starTrail = [];
+      filamentFadeTarget = 0;
+      return;
+    }
+
+    // Extend breadcrumb trail when stepping to a connected neighbor; reset on distant jumps
+    if (selectedIdx >= 0 && activeNeighbors.includes(index)) {
+      if (starTrail[starTrail.length - 1] !== index) {
+        starTrail.push(index);
+        if (starTrail.length > 9) starTrail.shift();
+      }
+    } else {
+      starTrail = [index];
+    }
+
+    selectedIdx = index;
+    activeNeighbors = findNearestNeighbors(index, 6, visited);
+    filaments.updateGeometry(index, activeNeighbors, starTrail);
+    filaments.lines.visible = true;
+    filamentFadeTarget = 1;
   };
 
   const setAutoRotateLocked = (locked: boolean) => {
@@ -864,17 +1743,21 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     }
     alphaAttr.needsUpdate = true;
 
-    // Emphasize active constellation lines and gently dim others
-    const lineColorAttr = constellationLines.geometry.getAttribute("color") as THREE.BufferAttribute;
-    const lc = lineColorAttr.array as Float32Array;
-    for (let i = 0; i < vertexTopics.length; i++) {
-      const mult =
-        activeTopicId === null ? 1.0 : vertexTopics[i] === activeTopicId ? 1.55 : 0.1;
-      lc[i * 3] = lineBaseColors[i * 3] * mult;
-      lc[i * 3 + 1] = lineBaseColors[i * 3 + 1] * mult;
-      lc[i * 3 + 2] = lineBaseColors[i * 3 + 2] * mult;
+    // Emphasize macro semantic bridges connected to the active constellation and dim others
+    const ba = bridges.alphaAttr.array as Float32Array;
+    const edgeCount = bridges.edgeTopicsA.length;
+    for (let e = 0; e < edgeCount; e++) {
+      const touches =
+        activeTopicId !== null &&
+        (bridges.edgeTopicsA[e] === activeTopicId || bridges.edgeTopicsB[e] === activeTopicId);
+      const mult = activeTopicId === null ? 1.0 : touches ? 1.85 : 0.08;
+      const start = e * bridges.vertsPerEdge;
+      const end = start + bridges.vertsPerEdge;
+      for (let v = start; v < end; v++) {
+        ba[v] = bridges.baseAlphas[v] * mult;
+      }
     }
-    lineColorAttr.needsUpdate = true;
+    bridges.alphaAttr.needsUpdate = true;
 
     // Emphasize active constellation gas clouds and dim unrelated nebulae
     const na = nebula.alphaAttr.array as Float32Array;
@@ -888,10 +1771,31 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
       na[i] = nebula.baseAlphas[i] * mult;
     }
     nebula.alphaAttr.needsUpdate = true;
+
+    // Emphasize physical cosmic bridge rivers, dust streams, and asteroid debris tied to active cluster
+    const updatePairLayer = (
+      attr: THREE.BufferAttribute,
+      base: Float32Array,
+      tA: Int32Array,
+      tB: Int32Array,
+      hitMult: number,
+      missMult: number,
+    ) => {
+      const dst = attr.array as Float32Array;
+      for (let i = 0; i < base.length; i++) {
+        const touches = activeTopicId !== null && (tA[i] === activeTopicId || tB[i] === activeTopicId);
+        const mult = activeTopicId === null ? 1.0 : touches ? hitMult : missMult;
+        dst[i] = base[i] * mult;
+      }
+      attr.needsUpdate = true;
+    };
+    updatePairLayer(bridgeGas.alphaAttr, bridgeGas.baseAlphas, bridgeGas.topicsA, bridgeGas.topicsB, 1.55, 0.12);
+    updatePairLayer(bridgeDust.alphaAttr, bridgeDust.baseAlphas, bridgeDust.topicsA, bridgeDust.topicsB, 1.45, 0.12);
+    updatePairLayer(asteroids.alphaAttr, asteroids.baseAlphas, asteroids.topicsA, asteroids.topicsB, 1.15, 0.22);
   };
 
   const setConstellationsVisible = (visible: boolean) => {
-    constellationLines.visible = visible;
+    bridges.lines.visible = visible;
   };
 
   const setVisualSettings = (s: VisualSettings) => {
@@ -912,48 +1816,26 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
 
     nebula.uniforms.uNebulaOpacity.value = s.nebulaOpacity;
     nebula.uniforms.uNebulaScale.value = s.nebulaScale;
+    bridgeGas.uniforms.uNebulaOpacity.value = s.bridgeClouds;
+    bridgeGas.uniforms.uNebulaScale.value = s.nebulaScale;
+    bridgeDust.uniforms.uDustOpacity.value = s.bridgeDust;
+    asteroids.uniforms.uAsteroidOpacity.value = s.asteroids;
+    darkClouds.uniforms.uDarkOpacity.value = s.darkClouds;
+    darkClouds.uniforms.uNebulaScale.value = s.nebulaScale;
     cosmicSky.uniforms.uSkyBrightness.value = s.skyBrightness;
     bgStars.uniforms.uBgOpacity.value = s.bgStarsOpacity;
-    (constellationLines.material as THREE.LineBasicMaterial).opacity = s.lineOpacity;
+    baseLineOpacity = s.lineOpacity;
+    bridges.uniforms.uOpacity.value = baseLineOpacity * bridgeDimFactor;
 
     renderer.toneMappingExposure = s.exposure;
   };
 
   const findNearestInConstellation = (starId: number, visited: Set<number>): number => {
-    const topicId = data.stars[starId].topic_id;
-    const sx = data.positions[starId * 3];
-    const sy = data.positions[starId * 3 + 1];
-    const sz = data.positions[starId * 3 + 2];
-
-    let bestIdx = -1;
-    let bestD2 = Infinity;
-    for (let i = 0; i < count; i++) {
-      if (i === starId || visited.has(i)) continue;
-      if (topicId >= 0 && data.stars[i].topic_id !== topicId) continue;
-      const dx = data.positions[i * 3] - sx;
-      const dy = data.positions[i * 3 + 1] - sy;
-      const dz = data.positions[i * 3 + 2] - sz;
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < bestD2) {
-        bestD2 = d2;
-        bestIdx = i;
-      }
+    if (starId === selectedIdx && activeNeighbors.length > 0 && !visited.has(activeNeighbors[0])) {
+      return activeNeighbors[0];
     }
-    if (bestIdx !== -1) return bestIdx;
-
-    for (let i = 0; i < count; i++) {
-      if (i === starId) continue;
-      if (topicId >= 0 && data.stars[i].topic_id !== topicId) continue;
-      const dx = data.positions[i * 3] - sx;
-      const dy = data.positions[i * 3 + 1] - sy;
-      const dz = data.positions[i * 3 + 2] - sz;
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < bestD2) {
-        bestD2 = d2;
-        bestIdx = i;
-      }
-    }
-    return bestIdx === -1 ? (starId + 1) % count : bestIdx;
+    const nearest = findNearestNeighbors(starId, 1, visited);
+    return nearest.length > 0 ? nearest[0] : (starId + 1) % count;
   };
 
   const update = (elapsedSec: number, nowMs: number) => {
@@ -961,7 +1843,23 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     originUniforms.uTime.value = elapsedSec;
     bgStars.uniforms.uTime.value = elapsedSec;
     nebula.uniforms.uTime.value = elapsedSec;
+    bridgeGas.uniforms.uTime.value = elapsedSec;
+    bridgeDust.uniforms.uTime.value = elapsedSec;
+    asteroids.uniforms.uTime.value = elapsedSec;
+    darkClouds.uniforms.uTime.value = elapsedSec;
+    bridges.uniforms.uTime.value = elapsedSec;
+    filaments.uniforms.uTime.value = elapsedSec;
     originUniforms.uHovered.value += (originHoveredTarget - originUniforms.uHovered.value) * 0.14;
+
+    // Smoothly blossom interactive star filaments on selection and step macro bridges back
+    filaments.uniforms.uFade.value += (filamentFadeTarget - filaments.uniforms.uFade.value) * 0.11;
+    if (filamentFadeTarget === 0 && filaments.uniforms.uFade.value < 0.005) {
+      filaments.uniforms.uFade.value = 0;
+      filaments.lines.visible = false;
+    }
+    const bridgeDimTarget = selectedIdx >= 0 ? 0.35 : 1.0;
+    bridgeDimFactor += (bridgeDimTarget - bridgeDimFactor) * 0.09;
+    bridges.uniforms.uOpacity.value = baseLineOpacity * bridgeDimFactor;
 
     const originDist = camera.position.length();
     originUniforms.uScale.value = THREE.MathUtils.clamp(originDist * 0.085, 4.2, 13.5);
@@ -993,6 +1891,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     composer.setSize(w, h);
     starUniforms.uPixelRatio.value = pr;
     bgStars.uniforms.uPixelRatio.value = pr;
+    bridgeDust.uniforms.uPixelRatio.value = pr;
   };
 
   return {

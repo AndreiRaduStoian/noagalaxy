@@ -271,7 +271,7 @@ export function createUI(
       </svg>
       <span class="dock-clusters-label">Constellations</span>
     </button>
-    <button type="button" class="dock-icon-btn dock-overlays is-active" title="Toggle constellation lines & labels" aria-pressed="true">
+    <button type="button" class="dock-icon-btn dock-overlays is-active" title="Toggle constellation bridges & labels" aria-pressed="true">
       <svg class="dock-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
         <path d="M2.2 10 C4.5 5.8 7.5 4.2 10 4.2 C12.5 4.2 15.5 5.8 17.8 10 C15.5 14.2 12.5 15.8 10 15.8 C7.5 15.8 4.5 14.2 2.2 10 Z"/>
         <circle cx="10" cy="10" r="2.4"/>

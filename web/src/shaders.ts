@@ -231,7 +231,57 @@ void main() {
   float farPockets = smoothstep(0.56, 0.88, fbm3(d * 3.2 + vec3(2.4, 9.1, 1.3)));
   vec3 farGlow = mix(vec3(0.008, 0.014, 0.032), vec3(0.022, 0.013, 0.028), warmMask) * farPockets * 0.55;
 
-  vec3 col = baseCol + (milkyWay + farGlow) * uSkyBrightness;
+  // Subtle distant deep-field spiral galaxies baked into the skybox (zero extra draw calls)
+  vec3 galaxies = vec3(0.0);
+  {
+    vec3 gc[6];
+    gc[0] = normalize(vec3( 0.58,  0.46, -0.67));
+    gc[1] = normalize(vec3(-0.71,  0.34,  0.61));
+    gc[2] = normalize(vec3(-0.42, -0.58, -0.70));
+    gc[3] = normalize(vec3( 0.77, -0.44,  0.46));
+    gc[4] = normalize(vec3( 0.14,  0.79,  0.60));
+    gc[5] = normalize(vec3(-0.22, -0.81,  0.54));
+
+    float gRad[6];
+    gRad[0] = 0.042; gRad[1] = 0.032; gRad[2] = 0.038;
+    gRad[3] = 0.028; gRad[4] = 0.034; gRad[5] = 0.025;
+
+    float gTilt[6];
+    gTilt[0] = 2.6; gTilt[1] = 1.9; gTilt[2] = 3.1;
+    gTilt[3] = 2.2; gTilt[4] = 1.6; gTilt[5] = 2.8;
+
+    float gTwist[6];
+    gTwist[0] = 5.2; gTwist[1] = -4.6; gTwist[2] = 6.0;
+    gTwist[3] = -5.5; gTwist[4] = 4.4; gTwist[5] = -5.0;
+
+    for (int i = 0; i < 6; i++) {
+      float dp = dot(d, gc[i]);
+      if (dp > 0.985) {
+        vec3 refUp = abs(gc[i].y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 uAxis = normalize(cross(refUp, gc[i]));
+        vec3 vAxis = cross(gc[i], uAxis);
+        vec2 loc = vec2(dot(d, uAxis), dot(d, vAxis)) / gRad[i];
+        // Rotate & tilt into an inclined disc
+        float ca = cos(float(i) * 1.13 + 0.4);
+        float sa = sin(float(i) * 1.13 + 0.4);
+        vec2 rot = vec2(loc.x * ca - loc.y * sa, (loc.x * sa + loc.y * ca) * gTilt[i]);
+        float r = length(rot);
+        if (r < 1.25) {
+          float ang = atan(rot.y, rot.x);
+          float arms = pow(0.5 + 0.5 * cos(ang * 2.0 + r * gTwist[i]), 2.6);
+          float disc = exp(-r * 3.1) * (0.35 + 0.85 * arms) * smoothstep(1.25, 0.25, r);
+          float core = exp(-r * r * 26.0) * 1.25;
+          vec3 coreCol = vec3(0.24, 0.20, 0.16);
+          vec3 armCol = mod(float(i), 2.0) < 0.5
+            ? vec3(0.11, 0.15, 0.24)
+            : vec3(0.20, 0.13, 0.18);
+          galaxies += coreCol * core + armCol * disc;
+        }
+      }
+    }
+  }
+
+  vec3 col = baseCol + (milkyWay + farGlow + galaxies) * uSkyBrightness;
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -394,6 +444,342 @@ void main() {
   vec3 col = mix(vAccent, vColor, smoothstep(0.28, 0.78, f));
   float alpha = clamp(density * vAlpha * vNearFade * uNebulaOpacity, 0.0, 1.0);
 
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+// Curved macro semantic bridges connecting related constellations in 1024-D embedding space
+export const BRIDGE_VERTEX_SHADER = /* glsl */ `
+attribute vec3 aColor;
+attribute float aT;
+attribute float aAlpha;
+
+varying vec3 vColor;
+varying float vT;
+varying float vAlpha;
+
+void main() {
+  vColor = aColor;
+  vT = aT;
+  vAlpha = aAlpha;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+export const BRIDGE_FRAGMENT_SHADER = /* glsl */ `
+uniform float uTime;
+uniform float uOpacity;
+
+varying vec3 vColor;
+varying float vT;
+varying float vAlpha;
+
+void main() {
+  // Soft taper at both endpoints so arcs emerge gently from constellation clouds
+  float ends = smoothstep(0.0, 0.16, vT) * smoothstep(1.0, 0.84, vT);
+  float shimmer = 0.88 + 0.12 * sin(vT * 12.566 - uTime * 0.65);
+  float alpha = ends * vAlpha * uOpacity * shimmer;
+  if (alpha < 0.002) discard;
+  gl_FragColor = vec4(vColor, alpha);
+}
+`;
+
+// Interactive radial filaments fanning out from a selected star + exploration breadcrumb trail
+export const FILAMENT_VERTEX_SHADER = /* glsl */ `
+attribute vec3 aColor;
+attribute float aT;
+attribute float aAlpha;
+attribute float aKind;
+
+varying vec3 vColor;
+varying float vT;
+varying float vAlpha;
+varying float vKind;
+
+void main() {
+  vColor = aColor;
+  vT = aT;
+  vAlpha = aAlpha;
+  vKind = aKind;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+export const FILAMENT_FRAGMENT_SHADER = /* glsl */ `
+uniform float uTime;
+uniform float uFade;
+
+varying vec3 vColor;
+varying float vT;
+varying float vAlpha;
+varying float vKind;
+
+void main() {
+  float alpha;
+  if (vKind < 0.5) {
+    // Radial neighbor filament: bright near selected star with gentle outward light pulse
+    float ends = smoothstep(0.0, 0.04, vT) * smoothstep(1.0, 0.88, vT);
+    float falloff = mix(1.0, 0.52, vT);
+    float pulse = 0.78 + 0.22 * sin(uTime * 2.4 - vT * 7.5);
+    alpha = ends * falloff * pulse * vAlpha * uFade;
+  } else {
+    // Breadcrumb trail linking previously hopped stars
+    float ends = smoothstep(0.0, 0.08, vT) * smoothstep(1.0, 0.92, vT);
+    alpha = ends * vAlpha * uFade;
+  }
+  if (alpha < 0.002) discard;
+  gl_FragColor = vec4(vColor, alpha);
+}
+`;
+
+// Drifting interstellar dust motes streaming gently along the 26 semantic bridge splines
+export const BRIDGE_DUST_VERTEX_SHADER = /* glsl */ `
+attribute vec3 aP0;
+attribute vec3 aCtrl;
+attribute vec3 aP1;
+attribute vec3 aOffset;
+attribute vec3 aColorA;
+attribute vec3 aColorB;
+attribute float aT;
+attribute float aSpeed;
+attribute float aSize;
+attribute float aAlpha;
+
+uniform float uTime;
+uniform float uPixelRatio;
+uniform float uDustOpacity;
+
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  float t = fract(aT + uTime * aSpeed);
+  float u = 1.0 - t;
+  vec3 spine = u * u * aP0 + 2.0 * u * t * aCtrl + t * t * aP1;
+
+  // Gentle breathing swirl around the bridge spine
+  float swirl = uTime * 0.25 + aT * 18.85;
+  vec3 off = aOffset;
+  off.x += sin(swirl) * 0.32;
+  off.y += cos(swirl * 0.85) * 0.24;
+  vec3 pos = spine + off;
+
+  vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+  float dist = max(-mvPosition.z, 1.0);
+
+  // Stay deliberately tinier and softer than clickable Noa stars
+  float px = clamp(aSize * uPixelRatio * (115.0 / dist), 1.0, 3.0 * uPixelRatio);
+  gl_PointSize = px;
+  gl_Position = projectionMatrix * mvPosition;
+
+  float ends = smoothstep(0.0, 0.14, t) * smoothstep(1.0, 0.86, t);
+  float nearFade = smoothstep(3.5, 14.0, dist);
+  float twinkle = 0.78 + 0.22 * sin(uTime * 1.1 + aT * 43.0);
+
+  vColor = mix(aColorA, aColorB, t) * 0.68;
+  vAlpha = aAlpha * ends * nearFade * twinkle * uDustOpacity;
+}
+`;
+
+export const BRIDGE_DUST_FRAGMENT_SHADER = /* glsl */ `
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  float r = length(gl_PointCoord - 0.5) * 2.0;
+  if (r > 1.0) discard;
+  float soft = exp(-r * r * 5.2) * smoothstep(1.0, 0.2, r);
+  float a = soft * vAlpha;
+  if (a < 0.003) discard;
+  gl_FragColor = vec4(vColor, a);
+}
+`;
+
+// Rim-lit dark silicate asteroid & debris shards tumbling along semantic bridges & outer belt
+export const ASTEROID_VERTEX_SHADER = /* glsl */ `
+attribute vec3 aAstPos;
+attribute vec3 aAstScale;
+attribute vec4 aAstRot;
+attribute vec3 aAstTint;
+attribute float aAstAlpha;
+
+uniform float uTime;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec3 vTint;
+varying float vAlpha;
+
+vec3 rotateAxisAngle(vec3 v, vec3 axis, float ang) {
+  float c = cos(ang);
+  float s = sin(ang);
+  return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
+}
+
+void main() {
+  vec3 axis = normalize(aAstRot.xyz);
+  float ang = aAstRot.w * 6.28318 + uTime * (0.09 + fract(aAstRot.w * 7.13) * 0.22);
+
+  vec3 scaled = position * aAstScale;
+  vec3 rotated = rotateAxisAngle(scaled, axis, ang);
+  vec3 rotNorm = normalize(rotateAxisAngle(normal / max(aAstScale, vec3(0.05)), axis, ang));
+
+  // Slow weightless drift
+  float bob = uTime * 0.18 + aAstRot.w * 25.13;
+  vec3 drift = vec3(sin(bob) * 0.28, cos(bob * 0.73) * 0.2, sin(bob * 0.55 + 1.4) * 0.28);
+  vec3 worldPos = aAstPos + drift + rotated;
+
+  vWorldPos = worldPos;
+  vWorldNormal = rotNorm;
+  vTint = aAstTint;
+  vAlpha = aAstAlpha;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(worldPos, 1.0);
+}
+`;
+
+export const ASTEROID_FRAGMENT_SHADER = /* glsl */ `
+uniform float uAsteroidOpacity;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec3 vTint;
+varying float vAlpha;
+
+void main() {
+  if (uAsteroidOpacity < 0.01) discard;
+  vec3 N = normalize(vWorldNormal);
+  vec3 V = normalize(cameraPosition - vWorldPos);
+  float camDist = length(cameraPosition - vWorldPos);
+
+  // Fade cleanly both at extreme overview and when very close to camera so rocks never photobomb star cards
+  float distFade = smoothstep(260.0, 105.0, camDist) * smoothstep(5.5, 16.0, camDist);
+
+  // Restrained warm key light from the (0, 0, 0) Origin Star — keep rock body dark volcanic slate
+  vec3 keyDir = normalize(-vWorldPos + vec3(0.001));
+  float ndl = max(dot(N, keyDir), 0.0);
+  float hemi = 0.5 + 0.5 * N.y;
+
+  // Sharp backlit Fresnel rim catching the bridge's constellation starlight
+  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.1);
+
+  vec3 rockBase = vec3(0.008, 0.010, 0.016);
+  vec3 keyLight = vec3(0.14, 0.105, 0.085) * ndl;
+  vec3 ambientFill = vTint * (0.022 + 0.024 * hemi);
+  vec3 rimGlow = mix(vTint, vec3(0.95, 0.88, 0.80), 0.2) * rim * 0.44;
+
+  vec3 col = rockBase + keyLight + ambientFill + rimGlow;
+  float alpha = clamp(vAlpha * distFade * uAsteroidOpacity, 0.0, 1.0);
+  if (alpha < 0.01) discard;
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+// Dark molecular absorption dust clouds (Horsehead / Coal Sack rifts with faint backlit rims)
+export const DARK_CLOUD_VERTEX_SHADER = /* glsl */ `
+attribute vec3 aCloudPos;
+attribute vec3 aCloudRim;
+attribute float aCloudSize;
+attribute float aCloudAlpha;
+attribute float aCloudSeed;
+
+uniform float uTime;
+uniform float uNebulaScale;
+
+varying vec2 vUv;
+varying vec3 vRim;
+varying float vAlpha;
+varying float vSeed;
+varying float vNearFade;
+
+void main() {
+  vUv = uv;
+  vRim = aCloudRim;
+  vAlpha = aCloudAlpha;
+  vSeed = aCloudSeed;
+
+  vec4 mvCenter = modelViewMatrix * vec4(aCloudPos, 1.0);
+  float camDist = max(-mvCenter.z, 0.01);
+  // Part gently as camera flies into a dark rift so foreground stars stay crystal clear
+  vNearFade = smoothstep(8.0, 32.0, camDist);
+
+  float spin = (fract(aCloudSeed * 19.73) - 0.5) * 0.016;
+  float ang = aCloudSeed * 6.28318 + uTime * spin;
+  float c = cos(ang);
+  float s = sin(ang);
+  vec2 rot = vec2(position.x * c - position.y * s, position.x * s + position.y * c);
+
+  mvCenter.xy += rot * aCloudSize * uNebulaScale;
+  gl_Position = projectionMatrix * mvCenter;
+}
+`;
+
+export const DARK_CLOUD_FRAGMENT_SHADER = /* glsl */ `
+uniform float uTime;
+uniform float uDarkOpacity;
+
+varying vec2 vUv;
+varying vec3 vRim;
+varying float vAlpha;
+varying float vSeed;
+varying float vNearFade;
+
+float hash2d(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float noise2d(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash2d(i);
+  float b = hash2d(i + vec2(1.0, 0.0));
+  float c = hash2d(i + vec2(0.0, 1.0));
+  float d = hash2d(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm2d(vec2 p) {
+  float sum = 0.0;
+  float amp = 0.54;
+  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 4; i++) {
+    sum += amp * noise2d(p);
+    p = rot * p * 2.08 + vec2(7.3, 14.1);
+    amp *= 0.5;
+  }
+  return sum;
+}
+
+void main() {
+  if (uDarkOpacity < 0.01) discard;
+  vec2 p = (vUv - 0.5) * 2.0;
+  float r = length(p);
+  if (r > 1.0) discard;
+
+  vec2 seedOffset = vec2(vSeed * 53.1, fract(vSeed * 21.7) * 47.9);
+  vec2 flow = vec2(uTime * 0.006, -uTime * 0.005);
+  vec2 np = p * 2.25 + seedOffset;
+
+  vec2 q = vec2(
+    fbm2d(np + flow),
+    fbm2d(np + vec2(4.7, 2.9) - flow * 0.6)
+  );
+  float f = fbm2d(np + 1.75 * q);
+
+  float radial = pow(smoothstep(1.0, 0.05, r), 1.85);
+  float wisps = smoothstep(0.28, 0.80, f);
+  float density = radial * wisps;
+
+  // Subtle backlit rusty-amber / constellation-tinted scatter along thin cloud edges
+  float rimBand = smoothstep(0.08, 0.30, density) * (1.0 - smoothstep(0.32, 0.65, density));
+  vec3 darkCore = vec3(0.0012, 0.0018, 0.0052);
+  vec3 edgeScatter = mix(vec3(0.036, 0.020, 0.026), vRim * 0.072, 0.65);
+  vec3 col = mix(darkCore, edgeScatter, rimBand * 0.82);
+
+  float alpha = clamp(density * vAlpha * vNearFade * uDarkOpacity, 0.0, 0.90);
+  if (alpha < 0.004) discard;
   gl_FragColor = vec4(col, alpha);
 }
 `;

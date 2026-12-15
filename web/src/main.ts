@@ -184,7 +184,7 @@ async function bootstrap(): Promise<void> {
     if (ui.isLetterOpen()) ui.closeLetter();
     selectedStarIdx = index;
     visitedStars.add(index);
-    scene.setSelectedIndex(index);
+    scene.setSelectedIndex(index, visitedStars);
     scene.setAutoRotateLocked(true);
     scene.flyToStar(index);
     ui.hideTooltip();
@@ -194,6 +194,7 @@ async function bootstrap(): Promise<void> {
 
   function clearSelection(): void {
     selectedStarIdx = -1;
+    visitedStars.clear();
     scene.setSelectedIndex(-1);
     ui.hideStarCard();
     if (!ui.isLetterOpen()) scene.setAutoRotateLocked(false);

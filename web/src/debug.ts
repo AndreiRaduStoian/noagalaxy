@@ -27,9 +27,13 @@ const KNOBS: KnobDef[] = [
 
   { key: "nebulaOpacity", label: "Gas clouds", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
   { key: "nebulaScale", label: "Cloud scale", min: 0.5, max: 2.2, step: 0.05, group: "Atmosphere" },
+  { key: "bridgeClouds", label: "Bridge gas rivers", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
+  { key: "bridgeDust", label: "Bridge dust stream", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
+  { key: "asteroids", label: "Asteroid debris", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
+  { key: "darkClouds", label: "Dark dust clouds", min: 0.0, max: 2.0, step: 0.05, group: "Atmosphere" },
   { key: "skyBrightness", label: "Cosmic sky", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
   { key: "bgStarsOpacity", label: "Deep-field stars", min: 0.0, max: 2.0, step: 0.05, group: "Atmosphere" },
-  { key: "lineOpacity", label: "Constellation lines", min: 0.0, max: 0.5, step: 0.01, group: "Atmosphere" },
+  { key: "lineOpacity", label: "Bridge lines", min: 0.0, max: 0.6, step: 0.01, group: "Atmosphere" },
 
   { key: "exposure", label: "Exposure", min: 0.5, max: 2.0, step: 0.05, group: "Tone" },
 ];
