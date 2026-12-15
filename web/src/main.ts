@@ -4,20 +4,49 @@ import { createGalaxyScene, OVERVIEW_POS, OVERVIEW_TARGET } from "./scene";
 import type { Cluster, GalaxyData, PickResult, Star } from "./types";
 import { createPreloader, createUI } from "./ui";
 
+interface StarManifest {
+  starCount: number;
+  chunkSize: number;
+  chunks: string[];
+}
+
+async function loadStars(): Promise<Star[]> {
+  const manifestRes = await fetch("/data/manifest.json");
+  const isJson = (manifestRes.headers.get("content-type") ?? "").includes("application/json");
+  if (manifestRes.ok && isJson) {
+    const manifest = (await manifestRes.json()) as StarManifest;
+    const chunkArrays = await Promise.all(
+      manifest.chunks.map(async (name) => {
+        const res = await fetch(`/data/${name}`);
+        if (!res.ok) throw new Error(`Could not fetch /data/${name}.`);
+        return (await res.json()) as Star[];
+      }),
+    );
+    const stars: Star[] = [];
+    for (const chunk of chunkArrays) {
+      for (let i = 0; i < chunk.length; i++) stars.push(chunk[i]);
+    }
+    return stars;
+  }
+
+  const legacyRes = await fetch("/data/stars.json");
+  if (!legacyRes.ok) throw new Error("Could not fetch galaxy stars from /data/.");
+  return (await legacyRes.json()) as Star[];
+}
+
 async function loadGalaxyData(): Promise<GalaxyData> {
-  const [posRes, starsRes, clustersRes] = await Promise.all([
+  const [posRes, clustersRes, stars] = await Promise.all([
     fetch("/data/positions.bin"),
-    fetch("/data/stars.json"),
     fetch("/data/clusters.json"),
+    loadStars(),
   ]);
 
-  if (!posRes.ok || !starsRes.ok || !clustersRes.ok) {
+  if (!posRes.ok || !clustersRes.ok) {
     throw new Error("Could not fetch galaxy assets from /data/.");
   }
 
-  const [posBuf, stars, clusters] = await Promise.all([
+  const [posBuf, clusters] = await Promise.all([
     posRes.arrayBuffer(),
-    starsRes.json() as Promise<Star[]>,
     clustersRes.json() as Promise<Cluster[]>,
   ]);
 

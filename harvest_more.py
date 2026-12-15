@@ -15,16 +15,54 @@ import polars as pl
 
 HF_TOKEN = os.environ.get("HF_TOKEN")
 
+DEFAULT_GOAL = 200_000
+DEFAULT_FILE_SIZE = 50_000
 MAX_PER_DOMAIN = 3
 SNIPPET_LEN = 240
 CHECKPOINT_EVERY = 2_500
 
-# Untouched multilingual sources:
-# - German, French, Spanish from HuggingFaceFW/fineweb-2 (train)
-# - Extra Dutch from HPLT/HPLT2.0_cleaned (since fineweb-2 nld_Latn/train was exhausted)
-FINEWEB2_LANGS = ["deu_Latn", "fra_Latn", "spa_Latn"]
-HPLT_NL_SHARD_DIRS = ["nld_Latn_1", "nld_Latn_2", "nld_Latn_3", "nld_Latn_4", "nld_Latn_5"]
-FINEWEB_DUMPS: list[str] = []
+ALL_LANGS = ["en", "deu", "fra", "spa", "nld"]
+
+# Ordered best-quality-first sources per language (already-scanned shards are skipped automatically)
+FINEWEB_EN_DUMPS = [
+    "data/CC-MAIN-2024-33",
+    "data/CC-MAIN-2024-26",
+    "data/CC-MAIN-2024-22",
+    "data/CC-MAIN-2024-18",
+    "data/CC-MAIN-2024-10",
+    "data/CC-MAIN-2023-50",
+    "data/CC-MAIN-2023-40",
+    "data/CC-MAIN-2023-23",
+    "data/CC-MAIN-2023-14",
+    "data/CC-MAIN-2023-06",
+]
+
+# Each entry: (repo_id, glob_pattern, schema_kind)
+LANG_SOURCES: dict[str, list[tuple[str, str, str]]] = {
+    "en": [
+        ("HuggingFaceFW/fineweb", f"{dump}/*.parquet", "fineweb")
+        for dump in FINEWEB_EN_DUMPS
+    ],
+    "deu": [
+        ("HPLT/HPLT2.0_cleaned", "deu_Latn/*.parquet", "hplt"),
+        ("HuggingFaceFW/fineweb-2", "data/deu_Latn_removed/train/*.parquet", "fineweb"),
+        ("allenai/c4", "multilingual/c4-de.tfrecord-*.json.gz", "mc4"),
+    ],
+    "fra": [
+        ("HPLT/HPLT2.0_cleaned", "fra_Latn/*.parquet", "hplt"),
+        ("HuggingFaceFW/fineweb-2", "data/fra_Latn_removed/train/*.parquet", "fineweb"),
+        ("allenai/c4", "multilingual/c4-fr.tfrecord-*.json.gz", "mc4"),
+    ],
+    "spa": [
+        ("HPLT/HPLT2.0_cleaned", "spa_Latn/*.parquet", "hplt"),
+        ("HuggingFaceFW/fineweb-2", "data/spa_Latn_removed/train/*.parquet", "fineweb"),
+        ("allenai/c4", "multilingual/c4-es.tfrecord-*.json.gz", "mc4"),
+    ],
+    "nld": [
+        ("HuggingFaceFW/fineweb-2", "data/nld_Latn_removed/train/*.parquet", "fineweb"),
+        ("allenai/c4", "multilingual/c4-nl.tfrecord-*.json.gz", "mc4"),
+    ],
+}
 
 CANDIDATES_DIR = Path("data/candidates")
 STATE_PATH = CANDIDATES_DIR / ".processed_shards.txt"
@@ -52,8 +90,18 @@ WHERE contains(text, 'Noa') AND regexp_matches(text, '\\bNoa\\b')
 """
 
 HPLT_QUERY = """
-SELECT u AS url, text, 'nld' AS language, CAST(ts AS VARCHAR) AS date
+SELECT u AS url, text, ? AS language, CAST(ts AS VARCHAR) AS date
 FROM read_parquet(?)
+WHERE contains(text, 'Noa') AND regexp_matches(text, '\\bNoa\\b')
+"""
+
+MC4_QUERY = """
+SELECT url, text, ? AS language, timestamp AS date
+FROM read_ndjson(
+    ?,
+    columns={url: 'VARCHAR', text: 'VARCHAR', timestamp: 'VARCHAR'},
+    ignore_errors=true
+)
 WHERE contains(text, 'Noa') AND regexp_matches(text, '\\bNoa\\b')
 """
 
@@ -66,19 +114,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--goal",
         type=int,
-        default=0,
-        help="Total candidates per language to reach (0 = automatically match current English total)",
+        default=DEFAULT_GOAL,
+        help="Total unique candidates to reach per language (default: 200,000)",
+    )
+    parser.add_argument(
+        "--langs",
+        nargs="*",
+        default=ALL_LANGS,
+        choices=ALL_LANGS,
+        help="Languages to harvest (default: en deu fra spa nld)",
+    )
+    parser.add_argument(
+        "--file-size",
+        type=int,
+        default=DEFAULT_FILE_SIZE,
+        help="Rotate to a new <n>_candidates.parquet file every N rows (0 = single file)",
     )
     parser.add_argument(
         "--batch-limit",
         type=int,
         default=0,
-        help="Optional max new candidates to write in this single run (0 = run until all languages match goal)",
+        help="Optional max new candidates to collect in this run (0 = until all languages hit --goal)",
     )
     parser.add_argument("--max-shards", type=int, default=0, help="0 = no limit")
-    parser.add_argument("--langs", nargs="*", default=FINEWEB2_LANGS)
-    parser.add_argument("--no-hplt-nl", action="store_true", help="Skip extra Dutch from HPLT 2.0")
-    parser.add_argument("--dumps", nargs="*", default=FINEWEB_DUMPS)
     return parser.parse_args()
 
 
@@ -172,8 +230,13 @@ def load_existing_candidates() -> tuple[set[str], Counter[str], Counter[str]]:
 
 def next_out_path() -> Path:
     CANDIDATES_DIR.mkdir(parents=True, exist_ok=True)
-    existing = list(CANDIDATES_DIR.glob("*.parquet"))
-    return CANDIDATES_DIR / f"{len(existing)}_candidates.parquet"
+    nums = []
+    for p in CANDIDATES_DIR.glob("*_candidates.parquet"):
+        prefix = p.name.split("_", 1)[0]
+        if prefix.isdigit():
+            nums.append(int(prefix))
+    next_id = max(nums) + 1 if nums else len(list(CANDIDATES_DIR.glob("*.parquet")))
+    return CANDIDATES_DIR / f"{next_id}_candidates.parquet"
 
 
 def save_parquet(rows: list[dict[str, str]], path: Path) -> None:
@@ -183,45 +246,35 @@ def save_parquet(rows: list[dict[str, str]], path: Path) -> None:
     tmp.replace(path)
 
 
-def list_shards_by_lang(
-    dumps: list[str],
-    langs: list[str],
-    include_hplt_nl: bool,
-    processed: set[str],
-) -> dict[str, list[Shard]]:
+def list_shards_by_lang(langs: list[str], processed: set[str]) -> dict[str, list[Shard]]:
     fs = HfFileSystem(token=HF_TOKEN)
-
-    def glob_repo(repo_id: str, pattern: str, lang_code: str, kind: str) -> list[Shard]:
-        prefix = f"datasets/{repo_id}/"
-        found = [
-            (repo_id, path.removeprefix(prefix), lang_code, kind)
-            for path in sorted(fs.glob(f"{prefix}{pattern}"))
-        ]
-        return [s for s in found if shard_key(s) not in processed]
-
     buckets: dict[str, list[Shard]] = {}
 
-    for cfg in langs:
-        code = norm_lang(cfg.split("_")[0])
-        shards = glob_repo("HuggingFaceFW/fineweb-2", f"data/{cfg}/train/*.parquet", code, "fineweb")
+    for lg in langs:
+        shards: list[Shard] = []
+        for repo_id, pattern, kind in LANG_SOURCES.get(lg, []):
+            prefix = f"datasets/{repo_id}/"
+            try:
+                paths = sorted(fs.glob(f"{prefix}{pattern}"))
+            except Exception as exc:
+                print(f"[warn] could not list {repo_id}/{pattern}: {exc}", flush=True)
+                continue
+            for path in paths:
+                shard: Shard = (repo_id, path.removeprefix(prefix), lg, kind)
+                if shard_key(shard) not in processed:
+                    shards.append(shard)
         if shards:
-            buckets[code] = shards
-
-    if include_hplt_nl:
-        nl_shards: list[Shard] = []
-        for subdir in HPLT_NL_SHARD_DIRS:
-            nl_shards.extend(glob_repo("HPLT/HPLT2.0_cleaned", f"{subdir}/*.parquet", "nld", "hplt"))
-        if nl_shards:
-            buckets.setdefault("nld", []).extend(nl_shards)
-
-    if dumps:
-        en_shards: list[Shard] = []
-        for dump in dumps:
-            en_shards.extend(glob_repo("HuggingFaceFW/fineweb", f"{dump}/*.parquet", "en", "fineweb"))
-        if en_shards:
-            buckets["en"] = en_shards
+            buckets[lg] = shards
 
     return buckets
+
+
+def query_shard(con: duckdb.DuckDBPyConnection, local_path: Path, lang_bucket: str, kind: str):
+    if kind == "hplt":
+        return con.execute(HPLT_QUERY, [lang_bucket, str(local_path)])
+    if kind == "mc4":
+        return con.execute(MC4_QUERY, [lang_bucket, str(local_path)])
+    return con.execute(FINEWEB_QUERY, [str(local_path)])
 
 
 def start_download(shard: Shard, tmp_dir: Path) -> Future[Path]:
@@ -252,31 +305,33 @@ def main() -> None:
 
     seen_urls, domain_counts, existing_langs = load_existing_candidates()
     processed = load_processed_shards()
-    goal_per_lang = args.goal if args.goal > 0 else max(existing_langs.get("en", 0), 20_000)
+    goal = args.goal
 
     print(
         f"Loaded {len(seen_urls):,} existing URLs ({len(domain_counts):,} domains) "
-        f"| English baseline: {existing_langs.get('en', 0):,} -> goal {goal_per_lang:,}/lang "
-        f"| skipping {len(processed):,} scanned shards"
+        f"| goal: {goal:,}/lang | skipping {len(processed):,} scanned shards"
     )
 
-    buckets = list_shards_by_lang(args.dumps, args.langs, not args.no_hplt_nl, processed)
-    active_langs = [lg for lg in buckets if existing_langs[lg] < goal_per_lang]
-    if not active_langs:
-        print("All configured languages have already reached the target goal!")
+    needed_langs = [lg for lg in args.langs if existing_langs[lg] < goal]
+    if not needed_langs:
+        print(f"All requested languages already have >= {goal:,} candidates!")
         return
 
-    needed = {lg: goal_per_lang - existing_langs[lg] for lg in active_langs}
+    buckets = list_shards_by_lang(needed_langs, processed)
+    active_langs = [lg for lg in needed_langs if lg in buckets]
+    if not active_langs:
+        raise RuntimeError("No unprocessed shards left for any requested language.")
+
+    needed = {lg: goal - existing_langs[lg] for lg in active_langs}
     total_needed = sum(needed.values())
     if args.batch_limit > 0:
         total_needed = min(total_needed, args.batch_limit)
 
     plan_str = ", ".join(
-        f"{lg}:+{needed[lg]:,} ({len(buckets[lg])} shards)" for lg in active_langs
+        f"{lg}:+{needed[lg]:,} ({len(buckets[lg]):,} shards)" for lg in active_langs
     )
-    print(f"Plan [{plan_str}] -> {out_path}")
+    print(f"Plan [{plan_str}] -> {out_path} (rotates every {args.file_size:,} rows)")
 
-    # Track total count per language (existing + newly collected)
     total_lang_counts = Counter(existing_langs)
     cursors = {lg: 0 for lg in active_langs}
     rr_pos = 0
@@ -286,7 +341,7 @@ def main() -> None:
         for _ in range(len(active_langs)):
             lg = active_langs[rr_pos % len(active_langs)]
             rr_pos += 1
-            if total_lang_counts[lg] >= goal_per_lang:
+            if total_lang_counts[lg] >= goal:
                 continue
             idx = cursors[lg]
             if idx < len(buckets[lg]):
@@ -298,6 +353,7 @@ def main() -> None:
     con.execute("SET enable_progress_bar = false;")
 
     rows: list[dict[str, str]] = []
+    total_collected = 0
     shards_done = 0
     last_checkpoint = 0
     tmp_dir = Path(tempfile.mkdtemp(prefix="noa_shards_"))
@@ -310,7 +366,6 @@ def main() -> None:
         pending = start_download(current, tmp_dir)
 
         while current is not None:
-            local_path = pending.result()
             shards_done += 1
             next_shard = (
                 pop_next_shard()
@@ -320,12 +375,14 @@ def main() -> None:
             next_pending = start_download(next_shard, tmp_dir) if next_shard is not None else None
 
             _, filename, lang_bucket, kind = current
-            query = HPLT_QUERY if kind == "hplt" else FINEWEB_QUERY
             hit_lang_goal = False
             hit_batch_limit = False
+            shard_ok = False
+            local_path: Path | None = None
 
             try:
-                cur = con.execute(query, [str(local_path)])
+                local_path = pending.result()
+                cur = query_shard(con, local_path, lang_bucket, kind)
                 while batch := cur.fetchmany(1000):
                     for url, text, lang, date in batch:
                         if not url or not text or url in seen_urls:
@@ -340,6 +397,7 @@ def main() -> None:
                         seen_urls.add(url)
                         domain_counts[domain] += 1
                         total_lang_counts[lang_bucket] += 1
+                        total_collected += 1
                         rows.append(
                             {
                                 "url": url,
@@ -349,36 +407,48 @@ def main() -> None:
                                 "snippet": snippet,
                             }
                         )
-                        if total_lang_counts[lang_bucket] >= goal_per_lang:
+                        if total_lang_counts[lang_bucket] >= goal:
                             hit_lang_goal = True
                             break
-                        if args.batch_limit > 0 and len(rows) >= args.batch_limit:
+                        if args.batch_limit > 0 and total_collected >= args.batch_limit:
                             hit_batch_limit = True
                             break
                     if hit_lang_goal or hit_batch_limit:
                         break
+                shard_ok = True
+            except Exception as exc:
+                print(f"[warn] skipping {filename}: {exc}", flush=True)
             finally:
-                local_path.unlink(missing_ok=True)
+                if local_path is not None:
+                    local_path.unlink(missing_ok=True)
 
-            if not hit_lang_goal and not hit_batch_limit:
+            if shard_ok and not hit_lang_goal and not hit_batch_limit:
                 record_processed_shard(current)
 
-            if len(rows) - last_checkpoint >= CHECKPOINT_EVERY:
+            # Rotate to a new numbered candidate file every --file-size rows
+            if args.file_size > 0 and len(rows) >= args.file_size:
+                save_parquet(rows, out_path)
+                print(f"Saved {len(rows):,} candidates to {out_path}", flush=True)
+                rows.clear()
+                last_checkpoint = 0
+                out_path = next_out_path()
+            elif len(rows) - last_checkpoint >= CHECKPOINT_EVERY:
                 save_parquet(rows, out_path)
                 last_checkpoint = len(rows)
 
             prog = " ".join(
-                f"{lg}:{total_lang_counts[lg]:,}/{goal_per_lang:,}" for lg in active_langs
+                f"{lg}:{total_lang_counts[lg]:,}/{goal:,}" for lg in active_langs
             )
             print(
-                f"Shards: {shards_done} | +{len(rows):,}/{total_needed:,} [{prog}] | {filename}",
+                f"Shards: {shards_done} | +{total_collected:,}/{total_needed:,} "
+                f"[{prog}] | {filename}",
                 flush=True,
             )
 
-            if hit_batch_limit or all(total_lang_counts[lg] >= goal_per_lang for lg in active_langs):
+            if hit_batch_limit or all(total_lang_counts[lg] >= goal for lg in active_langs):
                 break
 
-            while next_shard is not None and total_lang_counts[next_shard[2]] >= goal_per_lang:
+            while next_shard is not None and total_lang_counts[next_shard[2]] >= goal:
                 next_shard = (
                     pop_next_shard()
                     if (args.max_shards <= 0 or shards_done < args.max_shards)
@@ -395,12 +465,11 @@ def main() -> None:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    if not rows:
+    if rows:
+        save_parquet(rows, out_path)
+        print(f"Wrote {len(rows):,} new candidates to {out_path}")
+    elif total_collected == 0:
         print("No new candidates collected.")
-        return
-
-    save_parquet(rows, out_path)
-    print(f"Wrote {len(rows):,} new candidates to {out_path}")
 
 
 if __name__ == "__main__":

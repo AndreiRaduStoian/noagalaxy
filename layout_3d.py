@@ -9,6 +9,9 @@ import umap
 from embed import DEFAULT_MODEL, align_languages, get_embeddings
 
 
+DEFAULT_CHUNK_SIZE = 25_000
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("input_parquet", type=Path)
@@ -16,7 +19,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--target-weight", type=float, default=0.25)
     parser.add_argument("--squash-y", type=float, default=0.55)
+    parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     return parser.parse_args()
+
+
+def write_star_chunks(out_dir: Path, stars: list[dict], chunk_size: int) -> list[str]:
+    for stale in ("stars.json", "manifest.json"):
+        (out_dir / stale).unlink(missing_ok=True)
+    for stale in out_dir.glob("stars_*.json"):
+        stale.unlink(missing_ok=True)
+
+    size = max(1, chunk_size)
+    chunks: list[str] = []
+    for idx, start in enumerate(range(0, max(1, len(stars)), size)):
+        name = f"stars_{idx}.json"
+        (out_dir / name).write_text(
+            json.dumps(stars[start : start + size], ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        chunks.append(name)
+
+    manifest = {
+        "starCount": len(stars),
+        "chunkSize": size,
+        "chunks": chunks,
+    }
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2),
+        encoding="utf-8",
+    )
+    return chunks
 
 
 def default_out_dir(input_path: Path) -> Path:
@@ -59,8 +91,8 @@ def main() -> None:
         n_components=3,
         metric="cosine",
         n_neighbors=min(35, max(5, len(df) - 1)),
-        min_dist=0.5,
-        spread=3.5,
+        min_dist=0.25,
+        spread=1.5,
         target_weight=args.target_weight,
         # random_state=42,
         compatibility_layout=True,
@@ -71,7 +103,7 @@ def main() -> None:
     # 1. positions.bin (little-endian float32, interleaved x, y, z)
     coords.astype("<f4", copy=False).tofile(out_dir / "positions.bin")
 
-    # 2. stars.json
+    # 2. Chunked stars_*.json + manifest.json (keeps every file under Cloudflare's 25 MiB limit)
     star_cols = df.select("url", "domain", "lang", "date", "snippet", "topic_id", "topic_score")
     stars = [
         {
@@ -86,10 +118,7 @@ def main() -> None:
         }
         for i, row in enumerate(star_cols.iter_rows(named=True))
     ]
-    (out_dir / "stars.json").write_text(
-        json.dumps(stars, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    chunks = write_star_chunks(out_dir, stars, args.chunk_size)
 
     # 3. clusters.json
     topic_terms_col = df["topic_terms"].to_list()
@@ -125,7 +154,9 @@ def main() -> None:
     maxs = coords.max(axis=0)
     spans = maxs - mins
     unassigned = int(np.sum(topic_ids < 0))
-    print(f"Stars: {len(coords):,} (unassigned: {unassigned:,}) -> {out_dir}")
+    print(
+        f"Stars: {len(coords):,} ({len(chunks)} chunks, unassigned: {unassigned:,}) -> {out_dir}"
+    )
     print(
         f"Bounds: X [{mins[0]:.2f}, {maxs[0]:.2f}] ({spans[0]:.2f}) | "
         f"Y [{mins[1]:.2f}, {maxs[1]:.2f}] ({spans[1]:.2f}) | "
