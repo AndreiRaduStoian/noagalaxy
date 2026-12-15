@@ -10,6 +10,15 @@ from embed import DEFAULT_MODEL, align_languages, get_embeddings
 
 
 DEFAULT_CHUNK_SIZE = 25_000
+MAX_TITLE_LEN = 120
+
+
+def trim_title(raw: str | None, max_len: int = MAX_TITLE_LEN) -> str:
+    text = " ".join((raw or "").split())
+    if len(text) <= max_len:
+        return text
+    cut = text[: max_len - 1].rsplit(" ", 1)[0]
+    return f"{cut or text[: max_len - 1]}…"
 
 
 def parse_args() -> argparse.Namespace:
@@ -104,12 +113,17 @@ def main() -> None:
     coords.astype("<f4", copy=False).tofile(out_dir / "positions.bin")
 
     # 2. Chunked stars_*.json + manifest.json (keeps every file under Cloudflare's 25 MiB limit)
-    star_cols = df.select("url", "domain", "lang", "date", "snippet", "topic_id", "topic_score")
+    has_title = "title" in df.columns
+    cols = ["url", "domain", "lang", "date", "snippet", "topic_id", "topic_score"]
+    if has_title:
+        cols.insert(2, "title")
+    star_cols = df.select(cols)
     stars = [
         {
             "id": i,
             "url": row["url"],
             "domain": row["domain"],
+            "title": trim_title(row["title"]) if has_title else "",
             "lang": row["lang"],
             "date": row["date"],
             "snippet": row["snippet"],

@@ -29,3 +29,6 @@ Thumbs.db
 *.swp
 *.swo
 .idea/
+
+# Deployment
+web/.wrangler/

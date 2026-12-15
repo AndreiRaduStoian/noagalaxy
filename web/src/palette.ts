@@ -41,7 +41,12 @@ export function getTopicColor(topicId: number): string {
 export function getClusterDisplayName(cluster: Cluster): string {
   const override = CLUSTER_NAME_OVERRIDES[cluster.topic_id];
   if (override) return override;
-  const words = cluster.label
+  const trimmed = cluster.label.trim();
+  if (!trimmed) return `Constellation ${cluster.topic_id + 1}`;
+  // Curated display names contain no commas — preserve exact capitalization (e.g. "Planet of the Apes")
+  if (!trimmed.includes(",")) return trimmed;
+  // Legacy fallback for comma-separated c-TF-IDF keyword labels
+  const words = trimmed
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean)

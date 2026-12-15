@@ -2,6 +2,7 @@ export interface Star {
   id: number;
   url: string;
   domain: string;
+  title?: string;
   lang: string;
   date: string;
   snippet: string;
