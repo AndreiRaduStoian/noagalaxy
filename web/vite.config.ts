@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from "vite";
 const GALAXIES_DIR = path.resolve(__dirname, "../data/galaxies");
 const CHUNK_SIZE = 25_000;
 const AUTO_SPLIT_BYTES = 20 * 1024 * 1024;
-const STATIC_FILES = new Set(["positions.bin", "clusters.json", "manifest.json", "stars.json"]);
+const STATIC_FILES = new Set(["positions.bin", "star_meta.bin", "clusters.json", "manifest.json", "stars.json"]);
 const STAR_CHUNK_RE = /^stars_\d+\.json$/;
 
 const MIME: Record<string, string> = {
@@ -92,7 +92,7 @@ function galaxyDataPlugin(): Plugin {
       fs.rmSync(outData, { recursive: true, force: true });
       fs.mkdirSync(outData, { recursive: true });
 
-      for (const name of ["positions.bin", "clusters.json"]) {
+      for (const name of ["positions.bin", "star_meta.bin", "clusters.json"]) {
         const src = path.join(dataDir, name);
         if (fs.existsSync(src)) fs.copyFileSync(src, path.join(outData, name));
       }

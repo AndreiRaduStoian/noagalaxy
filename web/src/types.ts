@@ -26,8 +26,10 @@ export interface Cluster {
 }
 
 export interface GalaxyData {
+  count: number;
   positions: Float32Array;
-  stars: Star[];
+  topicIds: Int8Array;
+  topicScores: Float32Array;
   clusters: Cluster[];
 }
 

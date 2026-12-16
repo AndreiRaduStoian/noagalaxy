@@ -32,6 +32,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def write_star_meta(out_dir: Path, topic_ids: np.ndarray, topic_scores: np.ndarray) -> None:
+    """Write compact 2-byte/star binary [topic_id: int8, score_u8: uint8] for instant 3D boot."""
+    meta = np.empty((len(topic_ids), 2), dtype=np.uint8)
+    meta[:, 0] = np.clip(topic_ids, -128, 127).astype(np.int8).view(np.uint8)
+    meta[:, 1] = np.rint(np.clip(topic_scores, 0.0, 1.0) * 255.0).astype(np.uint8)
+    meta.tofile(out_dir / "star_meta.bin")
+
+
 def write_star_chunks(out_dir: Path, stars: list[dict], chunk_size: int) -> list[str]:
     for stale in ("stars.json", "manifest.json"):
         (out_dir / stale).unlink(missing_ok=True)
@@ -155,8 +163,9 @@ def main() -> None:
     raw_coords = reducer.fit_transform(emb, y=topic_ids)
     coords = normalize_coords(raw_coords, args.squash_y)
 
-    # 1. positions.bin (little-endian float32, interleaved x, y, z)
+    # 1. positions.bin (little-endian float32, interleaved x, y, z) + star_meta.bin (2 bytes/star)
     coords.astype("<f4", copy=False).tofile(out_dir / "positions.bin")
+    write_star_meta(out_dir, topic_ids, df["topic_score"].to_numpy())
 
     # 2. Chunked stars_*.json + manifest.json (keeps every file under Cloudflare's 25 MiB limit)
     has_title = "title" in df.columns

@@ -148,8 +148,17 @@ void main() {
 }
 `;
 
-export const SKY_FRAGMENT_SHADER = /* glsl */ `
-uniform float uSkyBrightness;
+export const SKY_BAKE_VERTEX_SHADER = /* glsl */ `
+varying vec3 vDir;
+
+void main() {
+  vDir = position;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+// One-shot procedural deep-space bake (Milky Way + dust rifts + 6 distant spiral galaxies -> CubeMap)
+export const SKY_BAKE_FRAGMENT_SHADER = /* glsl */ `
 varying vec3 vDir;
 
 float hash3(vec3 p) {
@@ -281,8 +290,24 @@ void main() {
     }
   }
 
-  vec3 col = baseCol + (milkyWay + farGlow + galaxies) * uSkyBrightness;
-  gl_FragColor = vec4(col, 1.0);
+  // Encode detail via sqrt() so RGBA8 keeps sub-1-LSB precision across dark Milky Way clouds
+  vec3 detail = clamp(milkyWay + farGlow + galaxies, 0.0, 1.0);
+  gl_FragColor = vec4(sqrt(detail), 1.0);
+}
+`;
+
+// Runtime skybox: analytical float32 zenith gradient + single cubemap lookup (replaces 28 3D FBM octaves/px)
+export const SKY_FRAGMENT_SHADER = /* glsl */ `
+uniform samplerCube uSkyMap;
+uniform float uSkyBrightness;
+varying vec3 vDir;
+
+void main() {
+  vec3 d = normalize(vDir);
+  vec3 baseCol = mix(vec3(0.0025, 0.0038, 0.0095), vec3(0.0055, 0.008, 0.019), 0.5 - 0.5 * d.y);
+  vec3 enc = textureCube(uSkyMap, d).rgb;
+  vec3 detail = enc * enc;
+  gl_FragColor = vec4(baseCol + detail * uSkyBrightness, 1.0);
 }
 `;
 
@@ -337,59 +362,18 @@ void main() {
 }
 `;
 
-// Domain-warped volumetric-style constellation gas cloud billboards (single instanced draw call)
-export const NEBULA_VERTEX_SHADER = /* glsl */ `
-attribute vec3 aCloudPos;
-attribute vec3 aCloudColor;
-attribute vec3 aCloudAccent;
-attribute float aCloudSize;
-attribute float aCloudAlpha;
-attribute float aCloudSeed;
-
-uniform float uTime;
-uniform float uNebulaScale;
-
+// One-shot GPU bake of a 2x2 domain-warped FBM cloud atlas (RG = ionized nebula, BA = dark dust)
+export const CLOUD_ATLAS_VERTEX_SHADER = /* glsl */ `
 varying vec2 vUv;
-varying vec3 vColor;
-varying vec3 vAccent;
-varying float vAlpha;
-varying float vSeed;
-varying float vNearFade;
 
 void main() {
   vUv = uv;
-  vColor = aCloudColor;
-  vAccent = aCloudAccent;
-  vAlpha = aCloudAlpha;
-  vSeed = aCloudSeed;
-
-  vec4 mvCenter = modelViewMatrix * vec4(aCloudPos, 1.0);
-  float camDist = max(-mvCenter.z, 0.01);
-
-  // Fade gently as camera flies right through a gas cloud so stars stay crystal clear
-  vNearFade = smoothstep(5.5, 28.0, camDist);
-
-  float spin = (fract(aCloudSeed * 17.31) - 0.5) * 0.025;
-  float ang = aCloudSeed * 6.28318 + uTime * spin;
-  float c = cos(ang);
-  float s = sin(ang);
-  vec2 rot = vec2(position.x * c - position.y * s, position.x * s + position.y * c);
-
-  mvCenter.xy += rot * aCloudSize * uNebulaScale;
-  gl_Position = projectionMatrix * mvCenter;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
 }
 `;
 
-export const NEBULA_FRAGMENT_SHADER = /* glsl */ `
-uniform float uTime;
-uniform float uNebulaOpacity;
-
+export const CLOUD_ATLAS_BAKE_FRAGMENT_SHADER = /* glsl */ `
 varying vec2 vUv;
-varying vec3 vColor;
-varying vec3 vAccent;
-varying float vAlpha;
-varying float vSeed;
-varying float vNearFade;
 
 float hash2(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -408,7 +392,7 @@ float noise2(vec2 p) {
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-float fbm2(vec2 p) {
+float fbmNeb(vec2 p) {
   float sum = 0.0;
   float amp = 0.54;
   mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
@@ -420,21 +404,131 @@ float fbm2(vec2 p) {
   return sum;
 }
 
-void main() {
-  vec2 p = (vUv - 0.5) * 2.0;
-  float r = length(p);
-  if (r > 1.0) discard;
+float fbmDark(vec2 p) {
+  float sum = 0.0;
+  float amp = 0.54;
+  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 4; i++) {
+    sum += amp * noise2(p);
+    p = rot * p * 2.08 + vec2(7.3, 14.1);
+    amp *= 0.5;
+  }
+  return sum;
+}
 
-  vec2 seedOffset = vec2(vSeed * 43.7, fract(vSeed * 13.37) * 61.3);
-  vec2 flow = vec2(uTime * 0.011, -uTime * 0.008);
-  vec2 np = p * 2.05 + seedOffset;
-
-  // Domain-warped FBM produces organic ionized wisps & filaments instead of round blobs
+float evalNeb(vec2 np, vec2 flow) {
   vec2 q = vec2(
-    fbm2(np + flow),
-    fbm2(np + vec2(5.2, 1.3) - flow * 0.7)
+    fbmNeb(np + flow),
+    fbmNeb(np + vec2(5.2, 1.3) - flow * 0.7)
   );
-  float f = fbm2(np + 1.55 * q);
+  return fbmNeb(np + 1.55 * q);
+}
+
+float evalDark(vec2 np, vec2 flow) {
+  vec2 q = vec2(
+    fbmDark(np + flow),
+    fbmDark(np + vec2(4.7, 2.9) - flow * 0.6)
+  );
+  return fbmDark(np + 1.75 * q);
+}
+
+void main() {
+  vec2 tile = floor(vUv * 2.0);
+  float tileIdx = tile.y * 2.0 + tile.x;
+  vec2 localUv = fract(vUv * 2.0);
+  vec2 p = (localUv - 0.5) * 2.0;
+
+  vec2 offN = vec2(tileIdx * 19.7 + 7.3, tileIdx * 31.1 + 13.7);
+  vec2 offD = vec2(tileIdx * 23.9 + 41.2, tileIdx * 17.3 + 29.4);
+
+  vec2 npN = p * 2.05 + offN;
+  vec2 npD = p * 2.25 + offD;
+
+  // Two gently phase-shifted warps per tile let runtime clouds breathe via a single texture fetch
+  float nebA = evalNeb(npN, vec2(0.0));
+  float nebB = evalNeb(npN, vec2(0.36, -0.26));
+  float darkA = evalDark(npD, vec2(0.0));
+  float darkB = evalDark(npD, vec2(0.30, -0.22));
+
+  gl_FragColor = clamp(vec4(nebA, nebB, darkA, darkB), 0.0, 1.0);
+}
+`;
+
+// Domain-warped constellation & bridge gas cloud billboards (vertex-culled + baked atlas lookup)
+export const NEBULA_VERTEX_SHADER = /* glsl */ `
+attribute vec3 aCloudPos;
+attribute vec3 aCloudColor;
+attribute vec3 aCloudAccent;
+attribute float aCloudSize;
+attribute float aCloudAlpha;
+attribute float aCloudSeed;
+
+uniform float uTime;
+uniform float uNebulaOpacity;
+uniform float uNebulaScale;
+
+varying vec2 vLocalPos;
+varying vec2 vAtlasUv;
+varying vec3 vColor;
+varying vec3 vAccent;
+varying float vEffAlpha;
+varying float vMorph;
+
+void main() {
+  vec4 mvCenter = modelViewMatrix * vec4(aCloudPos, 1.0);
+  float viewZ = -mvCenter.z;
+  float nearFade = smoothstep(7.5, 28.0, viewZ);
+  float effAlpha = aCloudAlpha * nearFade * uNebulaOpacity;
+
+  // Vertex-stage cull: behind camera, inside near fade, dimmed out, or slider at 0 -> 0 fragments
+  if (viewZ <= 7.5 || effAlpha < 0.002) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  float tileIdx = min(floor(aCloudSeed * 4.0), 3.0);
+  vec2 tileOrigin = vec2(mod(tileIdx, 2.0), floor(tileIdx * 0.5)) * 0.5;
+  float flipX = step(0.5, fract(aCloudSeed * 13.71));
+  float flipY = step(0.5, fract(aCloudSeed * 29.37));
+  vec2 fUv = vec2(mix(uv.x, 1.0 - uv.x, flipX), mix(uv.y, 1.0 - uv.y, flipY));
+
+  vLocalPos = (uv - 0.5) * 2.0;
+  vAtlasUv = tileOrigin + (0.003 + fUv * 0.494);
+  vColor = aCloudColor;
+  vAccent = aCloudAccent;
+  vEffAlpha = effAlpha;
+  vMorph = 0.5 + 0.5 * sin(uTime * 0.16 + aCloudSeed * 6.28318);
+
+  float spin = (fract(aCloudSeed * 17.31) - 0.5) * 0.025;
+  float ang = aCloudSeed * 6.28318 + uTime * spin;
+  float c = cos(ang);
+  float s = sin(ang);
+  vec2 rot = vec2(position.x * c - position.y * s, position.x * s + position.y * c);
+
+  // Subtly part near-plane footprint as cloud fades out to reduce close-up overdraw
+  float nearTaper = mix(0.72, 1.0, nearFade);
+  mvCenter.xy += rot * aCloudSize * uNebulaScale * nearTaper;
+  gl_Position = projectionMatrix * mvCenter;
+}
+`;
+
+export const NEBULA_FRAGMENT_SHADER = /* glsl */ `
+uniform sampler2D uCloudAtlas;
+
+varying vec2 vLocalPos;
+varying vec2 vAtlasUv;
+varying vec3 vColor;
+varying vec3 vAccent;
+varying float vEffAlpha;
+varying float vMorph;
+
+void main() {
+  float r2 = dot(vLocalPos, vLocalPos);
+  if (r2 > 1.0) discard;
+  float r = sqrt(r2);
+
+  vec2 s = texture2D(uCloudAtlas, vAtlasUv).rg;
+  float f = mix(s.x, s.y, vMorph);
 
   float radial = pow(smoothstep(1.0, 0.0, r), 2.1);
   float wisps = smoothstep(0.22, 0.86, f);
@@ -442,7 +536,7 @@ void main() {
   float density = radial * (wisps * 0.72 + ridge * 0.55);
 
   vec3 col = mix(vAccent, vColor, smoothstep(0.28, 0.78, f));
-  float alpha = clamp(density * vAlpha * vNearFade * uNebulaOpacity, 0.0, 1.0);
+  float alpha = clamp(density * vEffAlpha, 0.0, 1.0);
 
   gl_FragColor = vec4(col, alpha);
 }
@@ -604,11 +698,12 @@ attribute vec3 aAstTint;
 attribute float aAstAlpha;
 
 uniform float uTime;
+uniform float uAsteroidOpacity;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
 varying vec3 vTint;
-varying float vAlpha;
+varying float vEffAlpha;
 
 vec3 rotateAxisAngle(vec3 v, vec3 axis, float ang) {
   float c = cos(ang);
@@ -617,6 +712,14 @@ vec3 rotateAxisAngle(vec3 v, vec3 axis, float ang) {
 }
 
 void main() {
+  float camDist = length(cameraPosition - aAstPos);
+  float distFade = smoothstep(260.0, 105.0, camDist) * smoothstep(5.5, 16.0, camDist);
+  float effAlpha = aAstAlpha * distFade * uAsteroidOpacity;
+  if (effAlpha < 0.01) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
   vec3 axis = normalize(aAstRot.xyz);
   float ang = aAstRot.w * 6.28318 + uTime * (0.09 + fract(aAstRot.w * 7.13) * 0.22);
 
@@ -632,27 +735,20 @@ void main() {
   vWorldPos = worldPos;
   vWorldNormal = rotNorm;
   vTint = aAstTint;
-  vAlpha = aAstAlpha;
+  vEffAlpha = effAlpha;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(worldPos, 1.0);
 }
 `;
 
 export const ASTEROID_FRAGMENT_SHADER = /* glsl */ `
-uniform float uAsteroidOpacity;
-
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
 varying vec3 vTint;
-varying float vAlpha;
+varying float vEffAlpha;
 
 void main() {
-  if (uAsteroidOpacity < 0.01) discard;
   vec3 N = normalize(vWorldNormal);
   vec3 V = normalize(cameraPosition - vWorldPos);
-  float camDist = length(cameraPosition - vWorldPos);
-
-  // Fade cleanly both at extreme overview and when very close to camera so rocks never photobomb star cards
-  float distFade = smoothstep(260.0, 105.0, camDist) * smoothstep(5.5, 16.0, camDist);
 
   // Restrained warm key light from the (0, 0, 0) Origin Star — keep rock body dark volcanic slate
   vec3 keyDir = normalize(-vWorldPos + vec3(0.001));
@@ -668,13 +764,11 @@ void main() {
   vec3 rimGlow = mix(vTint, vec3(0.95, 0.88, 0.80), 0.2) * rim * 0.44;
 
   vec3 col = rockBase + keyLight + ambientFill + rimGlow;
-  float alpha = clamp(vAlpha * distFade * uAsteroidOpacity, 0.0, 1.0);
-  if (alpha < 0.01) discard;
-  gl_FragColor = vec4(col, alpha);
+  gl_FragColor = vec4(col, clamp(vEffAlpha, 0.0, 1.0));
 }
 `;
 
-// Dark molecular absorption dust clouds (Horsehead / Coal Sack rifts with faint backlit rims)
+// Dark molecular absorption dust clouds (vertex-culled + baked atlas lookup)
 export const DARK_CLOUD_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aCloudPos;
 attribute vec3 aCloudRim;
@@ -683,24 +777,38 @@ attribute float aCloudAlpha;
 attribute float aCloudSeed;
 
 uniform float uTime;
+uniform float uDarkOpacity;
 uniform float uNebulaScale;
 
-varying vec2 vUv;
+varying vec2 vLocalPos;
+varying vec2 vAtlasUv;
 varying vec3 vRim;
-varying float vAlpha;
-varying float vSeed;
-varying float vNearFade;
+varying float vEffAlpha;
+varying float vMorph;
 
 void main() {
-  vUv = uv;
-  vRim = aCloudRim;
-  vAlpha = aCloudAlpha;
-  vSeed = aCloudSeed;
-
   vec4 mvCenter = modelViewMatrix * vec4(aCloudPos, 1.0);
-  float camDist = max(-mvCenter.z, 0.01);
-  // Part gently as camera flies into a dark rift so foreground stars stay crystal clear
-  vNearFade = smoothstep(8.0, 32.0, camDist);
+  float viewZ = -mvCenter.z;
+  float nearFade = smoothstep(10.0, 32.0, viewZ);
+  float effAlpha = aCloudAlpha * nearFade * uDarkOpacity;
+
+  // Vertex-stage cull: behind camera, inside dark rift, or slider at 0 -> 0 fragments
+  if (viewZ <= 10.0 || effAlpha < 0.004) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  float tileIdx = min(floor(aCloudSeed * 4.0), 3.0);
+  vec2 tileOrigin = vec2(mod(tileIdx, 2.0), floor(tileIdx * 0.5)) * 0.5;
+  float flipX = step(0.5, fract(aCloudSeed * 17.13));
+  float flipY = step(0.5, fract(aCloudSeed * 31.79));
+  vec2 fUv = vec2(mix(uv.x, 1.0 - uv.x, flipX), mix(uv.y, 1.0 - uv.y, flipY));
+
+  vLocalPos = (uv - 0.5) * 2.0;
+  vAtlasUv = tileOrigin + (0.003 + fUv * 0.494);
+  vRim = aCloudRim;
+  vEffAlpha = effAlpha;
+  vMorph = 0.5 + 0.5 * sin(uTime * 0.11 + aCloudSeed * 6.28318);
 
   float spin = (fract(aCloudSeed * 19.73) - 0.5) * 0.016;
   float ang = aCloudSeed * 6.28318 + uTime * spin;
@@ -708,65 +816,28 @@ void main() {
   float s = sin(ang);
   vec2 rot = vec2(position.x * c - position.y * s, position.x * s + position.y * c);
 
-  mvCenter.xy += rot * aCloudSize * uNebulaScale;
+  float nearTaper = mix(0.72, 1.0, nearFade);
+  mvCenter.xy += rot * aCloudSize * uNebulaScale * nearTaper;
   gl_Position = projectionMatrix * mvCenter;
 }
 `;
 
 export const DARK_CLOUD_FRAGMENT_SHADER = /* glsl */ `
-uniform float uTime;
-uniform float uDarkOpacity;
+uniform sampler2D uCloudAtlas;
 
-varying vec2 vUv;
+varying vec2 vLocalPos;
+varying vec2 vAtlasUv;
 varying vec3 vRim;
-varying float vAlpha;
-varying float vSeed;
-varying float vNearFade;
-
-float hash2d(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-float noise2d(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float a = hash2d(i);
-  float b = hash2d(i + vec2(1.0, 0.0));
-  float c = hash2d(i + vec2(0.0, 1.0));
-  float d = hash2d(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
-float fbm2d(vec2 p) {
-  float sum = 0.0;
-  float amp = 0.54;
-  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-  for (int i = 0; i < 4; i++) {
-    sum += amp * noise2d(p);
-    p = rot * p * 2.08 + vec2(7.3, 14.1);
-    amp *= 0.5;
-  }
-  return sum;
-}
+varying float vEffAlpha;
+varying float vMorph;
 
 void main() {
-  if (uDarkOpacity < 0.01) discard;
-  vec2 p = (vUv - 0.5) * 2.0;
-  float r = length(p);
-  if (r > 1.0) discard;
+  float r2 = dot(vLocalPos, vLocalPos);
+  if (r2 > 1.0) discard;
+  float r = sqrt(r2);
 
-  vec2 seedOffset = vec2(vSeed * 53.1, fract(vSeed * 21.7) * 47.9);
-  vec2 flow = vec2(uTime * 0.006, -uTime * 0.005);
-  vec2 np = p * 2.25 + seedOffset;
-
-  vec2 q = vec2(
-    fbm2d(np + flow),
-    fbm2d(np + vec2(4.7, 2.9) - flow * 0.6)
-  );
-  float f = fbm2d(np + 1.75 * q);
+  vec2 s = texture2D(uCloudAtlas, vAtlasUv).ba;
+  float f = mix(s.x, s.y, vMorph);
 
   float radial = pow(smoothstep(1.0, 0.05, r), 1.85);
   float wisps = smoothstep(0.28, 0.80, f);
@@ -778,7 +849,7 @@ void main() {
   vec3 edgeScatter = mix(vec3(0.036, 0.020, 0.026), vRim * 0.072, 0.65);
   vec3 col = mix(darkCore, edgeScatter, rimBand * 0.82);
 
-  float alpha = clamp(density * vAlpha * vNearFade * uDarkOpacity, 0.0, 0.90);
+  float alpha = clamp(density * vEffAlpha, 0.0, 0.90);
   if (alpha < 0.004) discard;
   gl_FragColor = vec4(col, alpha);
 }

@@ -14,6 +14,8 @@ import {
   BRIDGE_DUST_VERTEX_SHADER,
   BRIDGE_FRAGMENT_SHADER,
   BRIDGE_VERTEX_SHADER,
+  CLOUD_ATLAS_BAKE_FRAGMENT_SHADER,
+  CLOUD_ATLAS_VERTEX_SHADER,
   DARK_CLOUD_FRAGMENT_SHADER,
   DARK_CLOUD_VERTEX_SHADER,
   FILAMENT_FRAGMENT_SHADER,
@@ -22,11 +24,14 @@ import {
   NEBULA_VERTEX_SHADER,
   ORIGIN_FRAGMENT_SHADER,
   ORIGIN_VERTEX_SHADER,
+  SKY_BAKE_FRAGMENT_SHADER,
+  SKY_BAKE_VERTEX_SHADER,
   SKY_FRAGMENT_SHADER,
   SKY_VERTEX_SHADER,
   STAR_FRAGMENT_SHADER,
   STAR_VERTEX_SHADER,
 } from "./shaders";
+import { createSpatialIndex } from "./spatial";
 import {
   DEFAULT_VISUAL_SETTINGS,
   type Cluster,
@@ -89,11 +94,70 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function buildCosmicSky(): {
+function bakeCloudAtlas(renderer: THREE.WebGLRenderer): THREE.Texture {
+  const target = new THREE.WebGLRenderTarget(1024, 1024, {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    wrapS: THREE.ClampToEdgeWrapping,
+    wrapT: THREE.ClampToEdgeWrapping,
+    generateMipmaps: false,
+    depthBuffer: false,
+    stencilBuffer: false,
+  });
+
+  const bakeScene = new THREE.Scene();
+  const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const geom = new THREE.PlaneGeometry(2, 2);
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: CLOUD_ATLAS_VERTEX_SHADER,
+    fragmentShader: CLOUD_ATLAS_BAKE_FRAGMENT_SHADER,
+    depthTest: false,
+    depthWrite: false,
+    blending: THREE.NoBlending,
+  });
+  bakeScene.add(new THREE.Mesh(geom, mat));
+
+  const prevTarget = renderer.getRenderTarget();
+  renderer.setRenderTarget(target);
+  renderer.render(bakeScene, orthoCam);
+  renderer.setRenderTarget(prevTarget);
+
+  geom.dispose();
+  mat.dispose();
+  return target.texture;
+}
+
+function buildCosmicSky(renderer: THREE.WebGLRenderer, cubeSize: number): {
   mesh: THREE.Mesh;
-  uniforms: { uSkyBrightness: { value: number } };
+  uniforms: { uSkyMap: { value: THREE.CubeTexture }; uSkyBrightness: { value: number } };
 } {
+  const cubeTarget = new THREE.WebGLCubeRenderTarget(cubeSize, {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    generateMipmaps: false,
+    depthBuffer: false,
+    stencilBuffer: false,
+  });
+
+  const bakeScene = new THREE.Scene();
+  const bakeGeom = new THREE.BoxGeometry(5, 5, 5);
+  const bakeMat = new THREE.ShaderMaterial({
+    vertexShader: SKY_BAKE_VERTEX_SHADER,
+    fragmentShader: SKY_BAKE_FRAGMENT_SHADER,
+    side: THREE.BackSide,
+    depthTest: false,
+    depthWrite: false,
+    blending: THREE.NoBlending,
+  });
+  bakeScene.add(new THREE.Mesh(bakeGeom, bakeMat));
+
+  const cubeCam = new THREE.CubeCamera(0.5, 10, cubeTarget);
+  cubeCam.update(renderer, bakeScene);
+  bakeGeom.dispose();
+  bakeMat.dispose();
+
   const uniforms = {
+    uSkyMap: { value: cubeTarget.texture },
     uSkyBrightness: { value: DEFAULT_VISUAL_SETTINGS.skyBrightness },
   };
   const mesh = new THREE.Mesh(
@@ -230,19 +294,23 @@ function buildBackgroundStars(pixelRatio: number): {
   return { points, uniforms };
 }
 
-function buildNebulaClouds(data: GalaxyData): {
+function buildNebulaClouds(
+  data: GalaxyData,
+  cloudAtlas: THREE.Texture,
+): {
   mesh: THREE.Mesh;
   alphaAttr: THREE.InstancedBufferAttribute;
   baseAlphas: Float32Array;
   cloudTopics: Int32Array;
   uniforms: {
     uTime: { value: number };
+    uCloudAtlas: { value: THREE.Texture };
     uNebulaOpacity: { value: number };
     uNebulaScale: { value: number };
   };
 } {
   const rand = mulberry32(90210);
-  const { positions, stars, clusters } = data;
+  const { count, positions, topicIds, topicScores, clusters } = data;
 
   const cloudPos: number[] = [];
   const cloudCol: number[] = [];
@@ -287,12 +355,12 @@ function buildNebulaClouds(data: GalaxyData): {
     const hueShift = cluster.topic_id % 2 === 0 ? 0.075 : -0.075;
 
     const members: { idx: number; dist: number; score: number }[] = [];
-    for (let i = 0; i < stars.length; i++) {
-      if (stars[i].topic_id !== cluster.topic_id) continue;
+    for (let i = 0; i < count; i++) {
+      if (topicIds[i] !== cluster.topic_id) continue;
       const dx = positions[i * 3] - cluster.x;
       const dy = positions[i * 3 + 1] - cluster.y;
       const dz = positions[i * 3 + 2] - cluster.z;
-      members.push({ idx: i, dist: Math.hypot(dx, dy, dz), score: stars[i].topic_score });
+      members.push({ idx: i, dist: Math.hypot(dx, dy, dz), score: topicScores[i] });
     }
     if (members.length === 0) continue;
 
@@ -399,6 +467,7 @@ function buildNebulaClouds(data: GalaxyData): {
 
   const uniforms = {
     uTime: { value: 0 },
+    uCloudAtlas: { value: cloudAtlas },
     uNebulaOpacity: { value: DEFAULT_VISUAL_SETTINGS.nebulaOpacity },
     uNebulaScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
   };
@@ -636,7 +705,10 @@ function buildMacroBridges(arcs: BridgeArc[]): MacroBridgeLayer {
 }
 
 // Ionized nebula gas rivers tracing the 26 curved 1024-D semantic bridges
-function buildBridgeGasClouds(arcs: BridgeArc[]): {
+function buildBridgeGasClouds(
+  arcs: BridgeArc[],
+  cloudAtlas: THREE.Texture,
+): {
   mesh: THREE.Mesh;
   alphaAttr: THREE.InstancedBufferAttribute;
   baseAlphas: Float32Array;
@@ -644,6 +716,7 @@ function buildBridgeGasClouds(arcs: BridgeArc[]): {
   topicsB: Int32Array;
   uniforms: {
     uTime: { value: number };
+    uCloudAtlas: { value: THREE.Texture };
     uNebulaOpacity: { value: number };
     uNebulaScale: { value: number };
   };
@@ -719,6 +792,7 @@ function buildBridgeGasClouds(arcs: BridgeArc[]): {
 
   const uniforms = {
     uTime: { value: 0 },
+    uCloudAtlas: { value: cloudAtlas },
     uNebulaOpacity: { value: DEFAULT_VISUAL_SETTINGS.bridgeClouds },
     uNebulaScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
   };
@@ -1012,10 +1086,12 @@ function buildAsteroidBelt(arcs: BridgeArc[]): {
 function buildDarkDustClouds(
   data: GalaxyData,
   arcs: BridgeArc[],
+  cloudAtlas: THREE.Texture,
 ): {
   mesh: THREE.Mesh;
   uniforms: {
     uTime: { value: number };
+    uCloudAtlas: { value: THREE.Texture };
     uDarkOpacity: { value: number };
     uNebulaScale: { value: number };
   };
@@ -1109,6 +1185,7 @@ function buildDarkDustClouds(
 
   const uniforms = {
     uTime: { value: 0 },
+    uCloudAtlas: { value: cloudAtlas },
     uDarkOpacity: { value: DEFAULT_VISUAL_SETTINGS.darkClouds },
     uNebulaScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
   };
@@ -1256,13 +1333,13 @@ function buildStarFilaments(data: GalaxyData): StarFilamentLayer {
 
   const updateGeometry = (starId: number, neighbors: number[], trail: number[]) => {
     let v = 0;
-    const baseHex = getTopicColor(data.stars[starId].topic_id);
+    const baseHex = getTopicColor(data.topicIds[starId]);
     c0.set(baseHex).lerp(white, 0.35);
 
     const nCount = Math.min(neighbors.length, MAX_NEIGHBORS);
     for (let i = 0; i < nCount; i++) {
       const nb = neighbors[i];
-      c1.set(getTopicColor(data.stars[nb].topic_id));
+      c1.set(getTopicColor(data.topicIds[nb]));
       // Filament #0 leads to the primary "Next nearby star" target — brightest
       const alpha = i === 0 ? 0.84 : Math.max(0.32, 0.62 - (i - 1) * 0.075);
       v = writeArc(v, starId, nb, NEIGHBOR_SEGS, c0, c1, alpha, 0, 0.09);
@@ -1343,8 +1420,9 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   controls.maxDistance = 280;
   controls.target.copy(OVERVIEW_TARGET);
 
-  // Layer 1: Infinite 3D procedural cosmic skybox (Milky Way + dark dust lanes)
-  const cosmicSky = buildCosmicSky();
+  // Layer 1: Pre-baked deep-space cosmic skybox cubemap (1024 on desktop, 512 on compact screens)
+  const skyCubeSize = Math.max(width, height) * pixelRatio >= 1600 ? 1024 : 512;
+  const cosmicSky = buildCosmicSky(renderer, skyCubeSize);
   scene.add(cosmicSky.mesh);
 
   // Layer 2: Distant deep-field background stars + gentle mid-disc dust motes
@@ -1352,15 +1430,16 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   scene.add(bgStars.points);
 
   // Layer 3: Constellation gas clouds + cosmic bridge rivers + dark molecular dust clouds + asteroids
+  const cloudAtlas = bakeCloudAtlas(renderer);
   const bridgeArcs = computeBridgeArcs(data);
 
-  const nebula = buildNebulaClouds(data);
+  const nebula = buildNebulaClouds(data, cloudAtlas);
   scene.add(nebula.mesh);
 
-  const bridgeGas = buildBridgeGasClouds(bridgeArcs);
+  const bridgeGas = buildBridgeGasClouds(bridgeArcs, cloudAtlas);
   scene.add(bridgeGas.mesh);
 
-  const darkClouds = buildDarkDustClouds(data, bridgeArcs);
+  const darkClouds = buildDarkDustClouds(data, bridgeArcs, cloudAtlas);
   scene.add(darkClouds.mesh);
 
   const bridgeDust = buildBridgeDust(bridgeArcs, pixelRatio);
@@ -1376,8 +1455,9 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const filaments = buildStarFilaments(data);
   scene.add(filaments.lines);
 
-  // Layer 5: Single-draw-call Noa starfield
-  const count = data.stars.length;
+  // Layer 5: Single-draw-call Noa starfield + 2-level CSR 3D spatial index
+  const { count, topicIds, topicScores } = data;
+  const spatial = createSpatialIndex(data.positions);
   const colors = new Float32Array(count * 3);
   const sizes = new Float32Array(count);
   const baseAlphas = new Float32Array(count);
@@ -1388,13 +1468,13 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const starHsl = { h: 0, s: 0, l: 0 };
 
   for (let i = 0; i < count; i++) {
-    const star = data.stars[i];
-    const seed = hash01(star.id);
+    const topicId = topicIds[i];
+    const seed = hash01(i);
     seeds[i] = seed;
     indices[i] = i;
 
-    tmpColor.set(getTopicColor(star.topic_id));
-    if (star.topic_id >= 0) {
+    tmpColor.set(getTopicColor(topicId));
+    if (topicId >= 0) {
       // Slightly enrich chroma so dense additive star clusters keep vibrant hues under ACESFilmic
       tmpColor.getHSL(starHsl);
       tmpColor.setHSL(starHsl.h, Math.min(1, starHsl.s * 1.24 + 0.06), starHsl.l * 0.94);
@@ -1403,11 +1483,11 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     colors[i * 3 + 1] = tmpColor.g;
     colors[i * 3 + 2] = tmpColor.b;
 
-    if (star.topic_id === -1) {
+    if (topicId === -1) {
       sizes[i] = 2.0 + seed * 1.2;
       baseAlphas[i] = 0.26;
     } else {
-      const score = Math.min(1, Math.max(0, star.topic_score));
+      const score = Math.min(1, Math.max(0, topicScores[i]));
       sizes[i] = 3.2 + score * 5.0;
       baseAlphas[i] = 0.62 + score * 0.34;
     }
@@ -1559,7 +1639,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     flyTo(OVERVIEW_POS, OVERVIEW_TARGET, 1400);
   };
 
-  // Picking (only Origin Star + Noa stars — background stars & nebula clouds are ignored)
+  // Picking via 2-level CSR 3D spatial grid (< 0.1 ms/frame vs linear 100k raycast)
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
 
@@ -1571,23 +1651,8 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     if (originHits.length > 0) return { kind: "origin" };
 
     const camDist = camera.position.distanceTo(controls.target);
-    raycaster.params.Points.threshold = THREE.MathUtils.clamp(camDist * 0.014, 1.0, 2.5);
-
-    const hits = raycaster.intersectObject(starPoints, false);
-    if (hits.length === 0) return null;
-
-    let bestIdx = -1;
-    let bestScore = Infinity;
-    for (const hit of hits) {
-      if (hit.index === undefined) continue;
-      const dimmed = currentMatchMask !== null && currentMatchMask[hit.index] === 0;
-      const penalty = dimmed ? 100 : 0;
-      const score = penalty + (hit.distanceToRay ?? 0) * 10 + hit.distance * 0.01;
-      if (score < bestScore) {
-        bestScore = score;
-        bestIdx = hit.index;
-      }
-    }
+    const threshold = THREE.MathUtils.clamp(camDist * 0.014, 1.0, 2.5);
+    const bestIdx = spatial.pickRay(raycaster.ray, threshold, currentMatchMask);
     return bestIdx >= 0 ? { kind: "star", index: bestIdx } : null;
   };
 
@@ -1608,88 +1673,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     starId: number,
     k: number,
     visited?: Set<number>,
-  ): number[] => {
-    const topicId = data.stars[starId].topic_id;
-    const sx = data.positions[starId * 3];
-    const sy = data.positions[starId * 3 + 1];
-    const sz = data.positions[starId * 3 + 2];
-
-    // Keep top-k closest indices via tiny insertion list (k = 6 -> near-zero GC)
-    const unvisIdx: number[] = [];
-    const unvisD2: number[] = [];
-    const visIdx: number[] = [];
-    const visD2: number[] = [];
-
-    const insert = (idxs: number[], dists: number[], id: number, d2: number, cap: number) => {
-      if (idxs.length >= cap && d2 >= dists[idxs.length - 1]) return;
-      let pos = idxs.length;
-      while (pos > 0 && d2 < dists[pos - 1]) pos--;
-      idxs.splice(pos, 0, id);
-      dists.splice(pos, 0, d2);
-      if (idxs.length > cap) {
-        idxs.pop();
-        dists.pop();
-      }
-    };
-
-    const runPass = (restrictTopic: boolean, respectMask: boolean, minDistSq: number) => {
-      for (let i = 0; i < count; i++) {
-        if (i === starId) continue;
-        if (restrictTopic && topicId >= 0 && data.stars[i].topic_id !== topicId) continue;
-        if (respectMask && currentMatchMask !== null && currentMatchMask[i] === 0) continue;
-        const dx = data.positions[i * 3] - sx;
-        const dy = data.positions[i * 3 + 1] - sy;
-        const dz = data.positions[i * 3 + 2] - sz;
-        const d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < minDistSq) continue;
-        if (visited?.has(i)) {
-          insert(visIdx, visD2, i, d2, k);
-        } else {
-          insert(unvisIdx, unvisD2, i, d2, k);
-        }
-      }
-    };
-
-    // Prefer distinct neighbors >= 1.5 units away so filaments form readable star-chart spans
-    runPass(true, true, 2.25);
-    if (unvisIdx.length + visIdx.length < k) {
-      unvisIdx.length = 0;
-      unvisD2.length = 0;
-      visIdx.length = 0;
-      visD2.length = 0;
-      runPass(true, true, 0);
-    }
-    if (unvisIdx.length + visIdx.length < k && currentMatchMask !== null) {
-      unvisIdx.length = 0;
-      unvisD2.length = 0;
-      visIdx.length = 0;
-      visD2.length = 0;
-      runPass(true, false, 0);
-    }
-    if (unvisIdx.length + visIdx.length < k && topicId >= 0) {
-      unvisIdx.length = 0;
-      unvisD2.length = 0;
-      visIdx.length = 0;
-      visD2.length = 0;
-      runPass(false, false, 0);
-    }
-
-    // Slot #0 is always the nearest unvisited star so Filament #0 matches "Next nearby star"
-    const result: number[] = [];
-    if (unvisIdx.length > 0) result.push(unvisIdx[0]);
-
-    // Merge remaining unvisited + visited by spatial closeness
-    let u = unvisIdx.length > 0 ? 1 : 0;
-    let v = 0;
-    while (result.length < k && (u < unvisIdx.length || v < visIdx.length)) {
-      if (v >= visIdx.length || (u < unvisIdx.length && unvisD2[u] <= visD2[v])) {
-        result.push(unvisIdx[u++]);
-      } else {
-        result.push(visIdx[v++]);
-      }
-    }
-    return result;
-  };
+  ): number[] => spatial.findNearest(starId, k, topicIds, currentMatchMask, visited);
 
   const setSelectedIndex = (index: number, visited?: Set<number>) => {
     starUniforms.uSelectedIndex.value = index;

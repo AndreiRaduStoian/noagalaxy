@@ -10,35 +10,60 @@ interface StarManifest {
   chunks: string[];
 }
 
-async function loadStars(): Promise<Star[]> {
+interface InitialPayload {
+  data: GalaxyData;
+  preloadedStars: (Star | null)[] | null;
+}
+
+function decodeStarMeta(buf: ArrayBuffer, expectedCount: number): {
+  topicIds: Int8Array;
+  topicScores: Float32Array;
+} | null {
+  if (buf.byteLength !== expectedCount * 2) return null;
+  const raw = new Uint8Array(buf);
+  const signed = new Int8Array(buf);
+  const topicIds = new Int8Array(expectedCount);
+  const topicScores = new Float32Array(expectedCount);
+  for (let i = 0; i < expectedCount; i++) {
+    topicIds[i] = signed[i * 2];
+    topicScores[i] = raw[i * 2 + 1] / 255;
+  }
+  return { topicIds, topicScores };
+}
+
+async function fetchStarChunks(
+  onChunk: (chunk: Star[], done: number, total: number) => void,
+): Promise<void> {
   const manifestRes = await fetch("/data/manifest.json");
   const isJson = (manifestRes.headers.get("content-type") ?? "").includes("application/json");
   if (manifestRes.ok && isJson) {
     const manifest = (await manifestRes.json()) as StarManifest;
-    const chunkArrays = await Promise.all(
+    const total = manifest.chunks.length;
+    let done = 0;
+    await Promise.all(
       manifest.chunks.map(async (name) => {
         const res = await fetch(`/data/${name}`);
         if (!res.ok) throw new Error(`Could not fetch /data/${name}.`);
-        return (await res.json()) as Star[];
+        const chunk = (await res.json()) as Star[];
+        done++;
+        onChunk(chunk, done, total);
       }),
     );
-    const stars: Star[] = [];
-    for (const chunk of chunkArrays) {
-      for (let i = 0; i < chunk.length; i++) stars.push(chunk[i]);
-    }
-    return stars;
+    return;
   }
 
   const legacyRes = await fetch("/data/stars.json");
   if (!legacyRes.ok) throw new Error("Could not fetch galaxy stars from /data/.");
-  return (await legacyRes.json()) as Star[];
+  const all = (await legacyRes.json()) as Star[];
+  onChunk(all, 1, 1);
 }
 
-async function loadGalaxyData(): Promise<GalaxyData> {
-  const [posRes, clustersRes, stars] = await Promise.all([
+async function loadInitialPayload(setStatus: (text: string) => void): Promise<InitialPayload> {
+  // Fast path: fetch ~1.4 MB of binary geometry + metadata for instant 3D first-paint
+  const [posRes, metaRes, clustersRes] = await Promise.all([
     fetch("/data/positions.bin"),
+    fetch("/data/star_meta.bin"),
     fetch("/data/clusters.json"),
-    loadStars(),
   ]);
 
   if (!posRes.ok || !clustersRes.ok) {
@@ -49,38 +74,90 @@ async function loadGalaxyData(): Promise<GalaxyData> {
     posRes.arrayBuffer(),
     clustersRes.json() as Promise<Cluster[]>,
   ]);
+  const positions = new Float32Array(posBuf);
+  const count = positions.length / 3;
+
+  if (metaRes.ok) {
+    const metaBuf = await metaRes.arrayBuffer();
+    const decoded = decodeStarMeta(metaBuf, count);
+    if (decoded) {
+      return {
+        data: {
+          count,
+          positions,
+          topicIds: decoded.topicIds,
+          topicScores: decoded.topicScores,
+          clusters,
+        },
+        preloadedStars: null,
+      };
+    }
+  }
+
+  // Legacy snapshot fallback (no star_meta.bin): stream chunks with progress indicator first
+  setStatus("Loading star charts…");
+  const stars: (Star | null)[] = new Array(count).fill(null);
+  const topicIds = new Int8Array(count);
+  const topicScores = new Float32Array(count);
+  await fetchStarChunks((chunk, done, total) => {
+    setStatus(`Loading star charts ${done}/${total}…`);
+    for (let i = 0; i < chunk.length; i++) {
+      const s = chunk[i];
+      if (s.id >= 0 && s.id < count) {
+        stars[s.id] = s;
+        topicIds[s.id] = s.topic_id;
+        topicScores[s.id] = s.topic_score;
+      }
+    }
+  });
 
   return {
-    positions: new Float32Array(posBuf),
-    stars,
-    clusters,
+    data: { count, positions, topicIds, topicScores, clusters },
+    preloadedStars: stars,
   };
+}
+
+function buildHaystack(s: Star): string {
+  return `${s.domain}\n${s.title ?? ""}\n${s.snippet}\n${s.url}`.toLowerCase();
 }
 
 async function bootstrap(): Promise<void> {
   const app = document.getElementById("app");
   if (!app) throw new Error("Missing #app container");
 
-  const dismissPreloader = createPreloader(app);
+  const preloader = createPreloader(app);
 
-  let data: GalaxyData;
+  let payload: InitialPayload;
   try {
-    data = await loadGalaxyData();
+    payload = await loadInitialPayload((text) => preloader.setStatus(text));
   } catch (err) {
-    const sub = app.querySelector(".preloader-sub");
-    if (sub) {
-      sub.textContent =
-        err instanceof Error ? err.message : "Failed to load galaxy data.";
-    }
+    preloader.setStatus(err instanceof Error ? err.message : "Failed to load galaxy data.");
     return;
   }
+
+  const { data } = payload;
+  const starCount = data.count;
+  const stars: (Star | null)[] = payload.preloadedStars ?? new Array<Star | null>(starCount).fill(null);
+  let starsFullyLoaded = payload.preloadedStars !== null;
+  let streamSuffix = starsFullyLoaded ? "" : "loading details…";
 
   const clusterMap = new Map<number, Cluster>(
     data.clusters.map((c) => [c.topic_id, c]),
   );
-  const searchHaystacks = data.stars.map((s) =>
-    `${s.domain}\n${s.snippet}\n${s.url}`.toLowerCase(),
-  );
+
+  // Lazy search index: saves ~35 MB RAM and startup CPU until the user actually searches
+  let searchHaystacks: (string | null)[] | null = null;
+  const ensureHaystacks = () => {
+    if (searchHaystacks !== null) return;
+    searchHaystacks = new Array<string | null>(starCount).fill(null);
+    for (let i = 0; i < starCount; i++) {
+      const s = stars[i];
+      if (s) searchHaystacks[i] = buildHaystack(s);
+    }
+  };
+
+  // Single reusable typed mask — zero allocations per keystroke
+  const filterMask = new Uint8Array(starCount);
 
   const scene = createGalaxyScene(app, data);
   const canvas = scene.renderer.domElement;
@@ -89,14 +166,17 @@ async function bootstrap(): Promise<void> {
 
   let activeTopicId: number | null = null;
   let searchQuery = "";
+  let searchDebounceId: number | null = null;
   let selectedStarIdx = -1;
-  let matchingIndices: number[] = [];
+  let cardNeedsHydration = false;
+  let bestMatchIdx = -1;
+  let lastVisibleCount = starCount;
   const visitedStars = new Set<number>();
 
   const ui = createUI(
     app,
     data.clusters,
-    data.stars.length,
+    starCount,
     {
       onResetOverview() {
         clearSelection();
@@ -123,13 +203,38 @@ async function bootstrap(): Promise<void> {
           if (cluster) scene.flyToCluster(cluster);
         }
       },
+      onSearchFocus() {
+        ensureHaystacks();
+      },
       onSearchChange(query) {
-        searchQuery = query.trim().toLowerCase();
-        recomputeFilter();
+        const normalized = query.trim().toLowerCase();
+        if (searchDebounceId !== null) {
+          window.clearTimeout(searchDebounceId);
+          searchDebounceId = null;
+        }
+        if (normalized === "") {
+          searchQuery = "";
+          recomputeFilter();
+          return;
+        }
+        searchDebounceId = window.setTimeout(() => {
+          searchDebounceId = null;
+          searchQuery = normalized;
+          recomputeFilter();
+        }, 150);
       },
       onSearchSubmit() {
-        if (matchingIndices.length > 0) {
-          selectStar(matchingIndices[0]);
+        if (searchDebounceId !== null) {
+          window.clearTimeout(searchDebounceId);
+          searchDebounceId = null;
+          const input = app.querySelector(".search-input") as HTMLInputElement | null;
+          if (input) {
+            searchQuery = input.value.trim().toLowerCase();
+            recomputeFilter();
+          }
+        }
+        if (bestMatchIdx >= 0) {
+          selectStar(bestMatchIdx);
         }
       },
       onDrift() {
@@ -150,34 +255,55 @@ async function bootstrap(): Promise<void> {
         closeOriginLetter();
       },
     },
-    dismissPreloader,
+    preloader.dismiss,
   );
 
+  if (streamSuffix) {
+    ui.setCount(starCount, starCount, streamSuffix);
+  }
+
   function recomputeFilter(): void {
-    const hasFilter = activeTopicId !== null || searchQuery.length > 0;
+    const hasSearch = searchQuery.length > 0;
+    const hasFilter = activeTopicId !== null || hasSearch;
     if (!hasFilter) {
-      matchingIndices = [];
+      bestMatchIdx = -1;
+      lastVisibleCount = starCount;
       scene.applyFilter(null, null);
-      ui.setCount(data.stars.length, data.stars.length);
+      ui.setCount(starCount, starCount, streamSuffix || undefined);
       ui.setSearchMeta(null);
       return;
     }
 
-    const mask = new Uint8Array(data.stars.length);
-    const matches: number[] = [];
-    for (let i = 0; i < data.stars.length; i++) {
-      const star = data.stars[i];
-      if (activeTopicId !== null && star.topic_id !== activeTopicId) continue;
-      if (searchQuery && !searchHaystacks[i].includes(searchQuery)) continue;
-      mask[i] = 1;
-      matches.push(i);
+    if (hasSearch) ensureHaystacks();
+
+    let matchCount = 0;
+    let topIdx = -1;
+    let topScore = -1;
+    const haystacks = searchHaystacks;
+    const { topicIds, topicScores } = data;
+
+    for (let i = 0; i < starCount; i++) {
+      let ok = activeTopicId === null || topicIds[i] === activeTopicId;
+      if (ok && hasSearch) {
+        const h = haystacks ? haystacks[i] : null;
+        ok = h !== null && h.includes(searchQuery);
+      }
+      filterMask[i] = ok ? 1 : 0;
+      if (ok) {
+        matchCount++;
+        const sc = topicScores[i];
+        if (sc > topScore) {
+          topScore = sc;
+          topIdx = i;
+        }
+      }
     }
 
-    matches.sort((a, b) => data.stars[b].topic_score - data.stars[a].topic_score);
-    matchingIndices = matches;
-    scene.applyFilter(mask, activeTopicId);
-    ui.setCount(matches.length, data.stars.length);
-    ui.setSearchMeta(searchQuery ? matches.length : null);
+    bestMatchIdx = topIdx;
+    lastVisibleCount = matchCount;
+    scene.applyFilter(filterMask, activeTopicId);
+    ui.setCount(matchCount, starCount, streamSuffix || undefined);
+    ui.setSearchMeta(hasSearch ? matchCount : null);
   }
 
   function selectStar(index: number): void {
@@ -188,12 +314,15 @@ async function bootstrap(): Promise<void> {
     scene.setAutoRotateLocked(true);
     scene.flyToStar(index);
     ui.hideTooltip();
-    const star = data.stars[index];
-    ui.showStarCard(star, clusterMap.get(star.topic_id));
+    const star = stars[index];
+    cardNeedsHydration = star === null;
+    const topicId = data.topicIds[index];
+    ui.showStarCard(star, clusterMap.get(topicId), topicId);
   }
 
   function clearSelection(): void {
     selectedStarIdx = -1;
+    cardNeedsHydration = false;
     visitedStars.clear();
     scene.setSelectedIndex(-1);
     ui.hideStarCard();
@@ -202,6 +331,7 @@ async function bootstrap(): Promise<void> {
 
   function openOriginLetter(): void {
     selectedStarIdx = -1;
+    visitedStars.clear();
     scene.setSelectedIndex(-1);
     ui.hideStarCard();
     ui.hideTooltip();
@@ -216,20 +346,21 @@ async function bootstrap(): Promise<void> {
   }
 
   function driftRandom(): void {
+    const { topicIds, topicScores } = data;
     const pool: number[] = [];
-    for (let i = 0; i < data.stars.length; i++) {
+    for (let i = 0; i < starCount; i++) {
       if (i === selectedStarIdx) continue;
-      const star = data.stars[i];
-      if (activeTopicId !== null && star.topic_id !== activeTopicId) continue;
-      if (star.topic_id >= 0 && star.topic_score >= 0.45) {
+      const tid = topicIds[i];
+      if (activeTopicId !== null && tid !== activeTopicId) continue;
+      if (tid >= 0 && topicScores[i] >= 0.45 && (starsFullyLoaded || stars[i] !== null)) {
         pool.push(i);
       }
     }
 
     if (pool.length === 0) {
-      for (let i = 0; i < data.stars.length; i++) {
+      for (let i = 0; i < starCount; i++) {
         if (i === selectedStarIdx) continue;
-        if (activeTopicId !== null && data.stars[i].topic_id !== activeTopicId) continue;
+        if (activeTopicId !== null && topicIds[i] !== activeTopicId) continue;
         pool.push(i);
       }
     }
@@ -237,6 +368,37 @@ async function bootstrap(): Promise<void> {
     if (pool.length === 0) return;
     const pickIdx = pool[Math.floor(Math.random() * pool.length)];
     selectStar(pickIdx);
+  }
+
+  // Stream stars_*.json chunks quietly in the background after 3D first-paint
+  if (!starsFullyLoaded) {
+    fetchStarChunks((chunk, done, total) => {
+      for (let i = 0; i < chunk.length; i++) {
+        const s = chunk[i];
+        if (s.id >= 0 && s.id < starCount) {
+          stars[s.id] = s;
+          if (searchHaystacks !== null) searchHaystacks[s.id] = buildHaystack(s);
+        }
+      }
+
+      starsFullyLoaded = done >= total;
+      streamSuffix = starsFullyLoaded ? "" : `loading details ${done}/${total}`;
+      ui.setCount(lastVisibleCount, starCount, streamSuffix || undefined);
+
+      // Populate currently open star card automatically if it was waiting on this chunk
+      if (cardNeedsHydration && selectedStarIdx >= 0 && stars[selectedStarIdx] !== null) {
+        cardNeedsHydration = false;
+        const topicId = data.topicIds[selectedStarIdx];
+        ui.showStarCard(stars[selectedStarIdx], clusterMap.get(topicId), topicId);
+      }
+      if (searchQuery.length > 0) {
+        recomputeFilter();
+      }
+    }).catch((err) => {
+      console.error("Background star chunk stream failed:", err);
+      streamSuffix = "";
+      ui.setCount(lastVisibleCount, starCount);
+    });
   }
 
   // Pointer picking (rAF-throttled hover on desktop + drag-safe tap on touch & mouse)
@@ -272,7 +434,13 @@ async function bootstrap(): Promise<void> {
       ui.showTooltip(clientX, clientY, "origin", clusterMap);
     } else if (hit?.kind === "star") {
       canvas.style.cursor = "pointer";
-      ui.showTooltip(clientX, clientY, data.stars[hit.index], clusterMap);
+      const s = stars[hit.index];
+      ui.showTooltip(
+        clientX,
+        clientY,
+        s ?? { pendingTopicId: data.topicIds[hit.index] },
+        clusterMap,
+      );
     } else {
       canvas.style.cursor = "grab";
       ui.hideTooltip();
@@ -348,7 +516,7 @@ async function bootstrap(): Promise<void> {
     scene.resize();
   });
 
-  // Gentle intro camera glide after data loads
+  // Gentle intro camera glide immediately after ~1.4 MB binary boot
   ui.hidePreloader();
   scene.flyTo(OVERVIEW_POS, OVERVIEW_TARGET, 2000);
 

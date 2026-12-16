@@ -11,6 +11,7 @@ import type { Cluster, Star } from "./types";
 export interface UiCallbacks {
   onResetOverview(): void;
   onSelectCluster(topicId: number | null): void;
+  onSearchFocus?(): void;
   onSearchChange(query: string): void;
   onSearchSubmit(): void;
   onDrift(): void;
@@ -20,14 +21,16 @@ export interface UiCallbacks {
   onCloseLetter(): void;
 }
 
+export type TooltipTarget = Star | "origin" | { pendingTopicId: number };
+
 export interface GalaxyUI {
-  setCount(visible: number, total: number): void;
+  setCount(visible: number, total: number, suffix?: string): void;
   setActiveCluster(topicId: number | null): void;
   setSearchMeta(matchCount: number | null): void;
   setOverlaysVisible(visible: boolean): void;
-  showTooltip(x: number, y: number, star: Star | "origin", clusterMap: Map<number, Cluster>): void;
+  showTooltip(x: number, y: number, target: TooltipTarget, clusterMap: Map<number, Cluster>): void;
   hideTooltip(): void;
-  showStarCard(star: Star, cluster: Cluster | undefined): void;
+  showStarCard(star: Star | null, cluster: Cluster | undefined, fallbackTopicId?: number): void;
   hideStarCard(): void;
   openLetter(): void;
   closeLetter(): void;
@@ -77,7 +80,12 @@ function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 }
 
-export function createPreloader(root: HTMLElement): () => void {
+export interface PreloaderHandle {
+  setStatus(text: string): void;
+  dismiss(): void;
+}
+
+export function createPreloader(root: HTMLElement): PreloaderHandle {
   const el = document.createElement("div");
   el.className = "preloader";
   el.innerHTML = `
@@ -90,10 +98,16 @@ export function createPreloader(root: HTMLElement): () => void {
     </div>
   `;
   root.appendChild(el);
+  const subEl = el.querySelector(".preloader-sub") as HTMLParagraphElement;
 
-  return () => {
-    el.classList.add("is-hidden");
-    window.setTimeout(() => el.remove(), 750);
+  return {
+    setStatus(text: string) {
+      subEl.textContent = text;
+    },
+    dismiss() {
+      el.classList.add("is-hidden");
+      window.setTimeout(() => el.remove(), 750);
+    },
   };
 }
 
@@ -296,6 +310,10 @@ export function createUI(
     clustersBtn.classList.toggle("is-active", open);
   };
 
+  searchInput.addEventListener("focus", () => {
+    callbacks.onSearchFocus?.();
+  });
+
   searchInput.addEventListener("input", () => {
     const q = searchInput.value;
     searchClear.classList.toggle("is-visible", q.length > 0);
@@ -398,11 +416,12 @@ export function createUI(
   const proj = new THREE.Vector3();
 
   return {
-    setCount(visible, total) {
-      countEl.textContent =
+    setCount(visible, total, suffix) {
+      const base =
         visible === total
           ? `${total.toLocaleString()} stars`
           : `${visible.toLocaleString()} / ${total.toLocaleString()} stars`;
+      countEl.textContent = suffix ? `${base} · ${suffix}` : base;
     },
 
     setActiveCluster(topicId) {
@@ -439,6 +458,21 @@ export function createUI(
         line.className = "tooltip-origin";
         line.textContent = "✦  0° 0′ 0″";
         tooltip.appendChild(line);
+      } else if ("pendingTopicId" in target) {
+        const head = document.createElement("div");
+        head.className = "tooltip-head";
+        const dot = document.createElement("span");
+        dot.className = "tooltip-dot";
+        dot.style.background = getTopicColor(target.pendingTopicId);
+        const cluster = clusterMap.get(target.pendingTopicId);
+        const dom = document.createElement("span");
+        dom.className = "tooltip-domain";
+        dom.textContent = cluster ? getClusterDisplayName(cluster) : "Wandering Star";
+        head.append(dot, dom);
+        const snip = document.createElement("p");
+        snip.className = "tooltip-snippet";
+        snip.textContent = "Loading star details…";
+        tooltip.append(head, snip);
       } else {
         const head = document.createElement("div");
         head.className = "tooltip-head";
@@ -477,11 +511,25 @@ export function createUI(
       tooltip.classList.remove("is-visible");
     },
 
-    showStarCard(star, cluster) {
-      const color = getTopicColor(star.topic_id);
+    showStarCard(star, cluster, fallbackTopicId = -1) {
+      const topicId = star ? star.topic_id : fallbackTopicId;
+      const color = getTopicColor(topicId);
       cardDot.style.background = color;
       cardDot.style.boxShadow = `0 0 10px ${color}`;
       cardCluster.textContent = cluster ? getClusterDisplayName(cluster) : "Wandering Star";
+
+      if (!star) {
+        cardDomain.textContent = "Syncing star catalog…";
+        cardDate.textContent = "";
+        cardDate.style.display = "none";
+        cardSep.style.display = "none";
+        cardSnippet.textContent = "Loading page details in the background…";
+        cardVisit.removeAttribute("href");
+        cardVisit.style.display = "none";
+        card.classList.add("is-open");
+        return;
+      }
+
       cardDomain.textContent = star.domain;
 
       const formatted = formatDate(star.date);
