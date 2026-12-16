@@ -18,6 +18,8 @@ import {
   CLOUD_ATLAS_VERTEX_SHADER,
   DARK_CLOUD_FRAGMENT_SHADER,
   DARK_CLOUD_VERTEX_SHADER,
+  DENSE_CLOUD_FRAGMENT_SHADER,
+  DENSE_CLOUD_VERTEX_SHADER,
   FILAMENT_FRAGMENT_SHADER,
   FILAMENT_VERTEX_SHADER,
   NEBULA_FRAGMENT_SHADER,
@@ -1212,6 +1214,256 @@ function buildDarkDustClouds(
   return { mesh, uniforms };
 }
 
+const DENSE_CLOUD_SLOTS = 24;
+
+interface DenseCloudLayer {
+  mesh: THREE.Mesh;
+  alphaAttr: THREE.InstancedBufferAttribute;
+  baseAlphas: Float32Array;
+  cloudTopics: Int32Array;
+  occlusionRadii: Float32Array;
+  starUniformsVec: THREE.Vector4[];
+  uniforms: {
+    uTime: { value: number };
+    uCloudAtlas: { value: THREE.Texture };
+    uDenseOpacity: { value: number };
+    uNebulaScale: { value: number };
+  };
+  syncStarOcclusion(): void;
+}
+
+// Sculpted semi-opaque colored cosmic dust banks & Bok globules (Carina / Pillars style)
+// Physically obstruct nebulae behind them and pair 1-to-1 with 3D star extinction & reddening
+function buildDenseClouds(
+  data: GalaxyData,
+  arcs: BridgeArc[],
+  cloudAtlas: THREE.Texture,
+): DenseCloudLayer {
+  const rand = mulberry32(80809);
+  const cloudPos: number[] = [];
+  const lightPos: number[] = [];
+  const shadowCols: number[] = [];
+  const litCols: number[] = [];
+  const rimCols: number[] = [];
+  const cloudSize: number[] = [];
+  const cloudAlpha: number[] = [];
+  const cloudSeed: number[] = [];
+  const cloudTopics: number[] = [];
+
+  const baseCol = new THREE.Color();
+  const shadowCol = new THREE.Color();
+  const litCol = new THREE.Color();
+  const rimCol = new THREE.Color();
+  const warmChampagne = new THREE.Color("#ffe3be");
+  const hsl = { h: 0, s: 0, l: 0 };
+
+  const pushDense = (
+    x: number,
+    y: number,
+    z: number,
+    lx: number,
+    ly: number,
+    lz: number,
+    radius: number,
+    alpha: number,
+    hex: string,
+    topicId: number,
+    isBokGlobule: boolean,
+  ) => {
+    if (cloudSize.length >= DENSE_CLOUD_SLOTS) return;
+    baseCol.set(hex);
+    baseCol.getHSL(hsl);
+
+    if (isBokGlobule) {
+      // Ink-dark velvety absorption knot with faint moody outer dust scatter
+      shadowCol.setHSL(hsl.h, Math.min(1, hsl.s * 0.85 + 0.05), 0.009);
+      litCol.setHSL(hsl.h, Math.min(1, hsl.s * 1.0 + 0.05), 0.034);
+      rimCol.setHSL((hsl.h + 0.02) % 1, Math.min(1, hsl.s * 1.05), 0.24).lerp(warmChampagne, 0.2);
+    } else {
+      // Deep velvety colored cosmic dust bank (Carina / JWST palette): moody & rich, never bright paint
+      shadowCol.setHSL(hsl.h, Math.min(1, hsl.s * 1.18 + 0.06), 0.015);
+      litCol.setHSL(hsl.h, Math.min(1, hsl.s * 1.15 + 0.06), 0.072);
+      rimCol.setHSL((hsl.h + 0.03) % 1, Math.min(1, hsl.s * 1.08 + 0.05), 0.36).lerp(warmChampagne, 0.22);
+    }
+
+    cloudPos.push(x, y, z);
+    lightPos.push(lx, ly, lz);
+    shadowCols.push(shadowCol.r, shadowCol.g, shadowCol.b);
+    litCols.push(litCol.r, litCol.g, litCol.b);
+    rimCols.push(rimCol.r, rimCol.g, rimCol.b);
+    cloudSize.push(radius);
+    cloudAlpha.push(alpha);
+    cloudSeed.push(rand());
+    cloudTopics.push(topicId);
+  };
+
+  // 1. 16 constellation-colored sculpted dust banks hugging the flanks of the 12 richest constellations
+  //    (top 4 get a 2-puff overlapping sculpted dust tendril; next 8 get 1 rich colored dust bank)
+  const ranked = data.clusters
+    .filter((c) => c.topic_id >= 0)
+    .sort((a, b) => b.count - a.count);
+
+  const originKeepoutSq = 13 * 13;
+  const pickFlank = (c: Cluster, ang: number, dist: number, yJit: number): [number, number, number] => {
+    let x = c.x + Math.cos(ang) * dist;
+    let y = c.y + yJit;
+    let z = c.z + Math.sin(ang) * dist;
+    // Keep the immediate (0, 0, 0) Origin Star Easter egg unobstructed
+    if (x * x + y * y + z * z < originKeepoutSq) {
+      x = c.x - Math.cos(ang) * dist;
+      z = c.z - Math.sin(ang) * dist;
+    }
+    return [x, y, z];
+  };
+
+  const bankClusters = ranked.slice(0, 12);
+  for (let idx = 0; idx < bankClusters.length; idx++) {
+    const c = bankClusters[idx];
+    const hex = getTopicColor(c.topic_id);
+    const puffs = idx < 4 ? 2 : 1;
+    const baseAng = rand() * Math.PI * 2;
+
+    for (let p = 0; p < puffs; p++) {
+      const ang = baseAng + p * (0.48 + rand() * 0.28);
+      const offset = 6.5 + rand() * 5.8 + p * 3.8;
+      const [x, y, z] = pickFlank(c, ang, offset, (rand() - 0.5) * 5.5);
+      // Light direction blends host constellation core + (0, 0, 0) Origin Star
+      const lx = c.x * 0.7;
+      const ly = c.y * 0.7;
+      const lz = c.z * 0.7;
+      const rad = (p === 0 ? 11.2 : 9.0) + rand() * 4.2;
+      pushDense(x, y, z, lx, ly, lz, rad, 0.84 + rand() * 0.08, hex, c.topic_id, false);
+    }
+  }
+
+  // 2. 5 darker Bok-globule knots carved along the flanks of the strongest semantic bridges
+  const strongArcs = [...arcs].sort((a, b) => b.weight - a.weight);
+  const pt = new THREE.Vector3();
+  const mixCol = new THREE.Color();
+  for (let i = 0; i < Math.min(5, strongArcs.length); i++) {
+    const arc = strongArcs[i];
+    const t = 0.32 + rand() * 0.36;
+    evalBezier(arc, t, pt);
+    const ang = rand() * Math.PI * 2;
+    const off = 5.0 + rand() * 4.5;
+    const x = pt.x + Math.cos(ang) * off;
+    const y = pt.y + (rand() - 0.5) * 4.5;
+    const z = pt.z + Math.sin(ang) * off;
+    mixCol.lerpColors(arc.colA, arc.colB, t);
+    pushDense(
+      x,
+      y,
+      z,
+      pt.x,
+      pt.y,
+      pt.z,
+      8.5 + rand() * 4.2,
+      0.92 + rand() * 0.04,
+      `#${mixCol.getHexString()}`,
+      arc.a.topic_id,
+      true,
+    );
+  }
+
+  // 3. 3 mid-foreground sculpted colored dust banks for rich 3D parallax occlusion while orbiting
+  const parallaxPalettes = ["#7c4c76", "#3d7080", "#875349"];
+  for (let i = 0; i < 3; i++) {
+    const ang = (i / 3) * Math.PI * 2 + 0.55 + (rand() - 0.5) * 0.35;
+    const r = 36 + rand() * 18;
+    const y = (rand() - 0.5) * 14;
+    pushDense(
+      Math.cos(ang) * r,
+      y,
+      Math.sin(ang) * r,
+      0,
+      0,
+      0,
+      10.5 + rand() * 3.5,
+      0.82 + rand() * 0.08,
+      parallaxPalettes[i],
+      -1,
+      false,
+    );
+  }
+
+  const baseQuad = new THREE.PlaneGeometry(2, 2);
+  const geom = new THREE.InstancedBufferGeometry();
+  geom.index = baseQuad.index;
+  geom.attributes.position = baseQuad.attributes.position;
+  geom.attributes.uv = baseQuad.attributes.uv;
+  geom.instanceCount = cloudSize.length;
+
+  const baseAlphas = new Float32Array(cloudAlpha);
+  const alphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(baseAlphas), 1);
+
+  geom.setAttribute("aCloudPos", new THREE.InstancedBufferAttribute(new Float32Array(cloudPos), 3));
+  geom.setAttribute("aLightPos", new THREE.InstancedBufferAttribute(new Float32Array(lightPos), 3));
+  geom.setAttribute("aShadowCol", new THREE.InstancedBufferAttribute(new Float32Array(shadowCols), 3));
+  geom.setAttribute("aLitCol", new THREE.InstancedBufferAttribute(new Float32Array(litCols), 3));
+  geom.setAttribute("aRimCol", new THREE.InstancedBufferAttribute(new Float32Array(rimCols), 3));
+  geom.setAttribute("aCloudSize", new THREE.InstancedBufferAttribute(new Float32Array(cloudSize), 1));
+  geom.setAttribute("aCloudAlpha", alphaAttr);
+  geom.setAttribute("aCloudSeed", new THREE.InstancedBufferAttribute(new Float32Array(cloudSeed), 1));
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uCloudAtlas: { value: cloudAtlas },
+    uDenseOpacity: { value: DEFAULT_VISUAL_SETTINGS.denseClouds },
+    uNebulaScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: DENSE_CLOUD_VERTEX_SHADER,
+    fragmentShader: DENSE_CLOUD_FRAGMENT_SHADER,
+    uniforms,
+    blending: THREE.NormalBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 1;
+
+  // Pack (x, y, z, floor(occlRadius * 10) + alpha) into 24 vec4s for STAR_VERTEX_SHADER occlusion
+  const occlusionRadii = new Float32Array(DENSE_CLOUD_SLOTS);
+  const starUniformsVec: THREE.Vector4[] = [];
+  for (let i = 0; i < DENSE_CLOUD_SLOTS; i++) {
+    if (i < cloudSize.length) {
+      // Match visual dense cloud body (feathered beyond ~0.78 of billboard radius)
+      occlusionRadii[i] = cloudSize[i] * 0.78;
+      starUniformsVec.push(new THREE.Vector4(cloudPos[i * 3], cloudPos[i * 3 + 1], cloudPos[i * 3 + 2], 0));
+    } else {
+      occlusionRadii[i] = 0;
+      starUniformsVec.push(new THREE.Vector4(0, 0, 0, 0));
+    }
+  }
+
+  const syncStarOcclusion = () => {
+    const arr = alphaAttr.array as Float32Array;
+    for (let i = 0; i < DENSE_CLOUD_SLOTS; i++) {
+      if (i < cloudSize.length) {
+        const a = THREE.MathUtils.clamp(arr[i], 0, 0.99);
+        starUniformsVec[i].w = Math.floor(occlusionRadii[i] * 10) + a;
+      } else {
+        starUniformsVec[i].w = 0;
+      }
+    }
+  };
+  syncStarOcclusion();
+
+  return {
+    mesh,
+    alphaAttr,
+    baseAlphas,
+    cloudTopics: new Int32Array(cloudTopics),
+    occlusionRadii,
+    starUniformsVec,
+    uniforms,
+    syncStarOcclusion,
+  };
+}
+
 interface StarFilamentLayer {
   lines: THREE.LineSegments;
   uniforms: {
@@ -1450,6 +1702,9 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const darkClouds = buildDarkDustClouds(data, bridgeArcs, cloudAtlas);
   scene.add(darkClouds.mesh);
 
+  const denseClouds = buildDenseClouds(data, bridgeArcs, cloudAtlas);
+  scene.add(denseClouds.mesh);
+
   const bridgeDust = buildBridgeDust(bridgeArcs, pixelRatio);
   scene.add(bridgeDust.points);
 
@@ -1518,6 +1773,9 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     uSelectedIndex: { value: -1 },
     uSizeScale: { value: DEFAULT_VISUAL_SETTINGS.sizeScale },
     uMaxPointSize: { value: DEFAULT_VISUAL_SETTINGS.maxPointSize },
+    uDenseClouds: { value: denseClouds.starUniformsVec },
+    uDenseOcclusion: { value: DEFAULT_VISUAL_SETTINGS.denseClouds },
+    uDenseScale: { value: DEFAULT_VISUAL_SETTINGS.nebulaScale },
     uCoreSharpness: { value: DEFAULT_VISUAL_SETTINGS.coreSharpness },
     uCoreBrightness: { value: DEFAULT_VISUAL_SETTINGS.coreBrightness },
     uHaloStrength: { value: DEFAULT_VISUAL_SETTINGS.haloStrength },
@@ -1793,6 +2051,20 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     updatePairLayer(bridgeGas.alphaAttr, bridgeGas.baseAlphas, bridgeGas.topicsA, bridgeGas.topicsB, 1.55, 0.12);
     updatePairLayer(bridgeDust.alphaAttr, bridgeDust.baseAlphas, bridgeDust.topicsA, bridgeDust.topicsB, 1.45, 0.12);
     updatePairLayer(asteroids.alphaAttr, asteroids.baseAlphas, asteroids.topicsA, asteroids.topicsB, 1.15, 0.22);
+
+    // Dim unrelated dense dust banks and sync star extinction when filtering to one constellation
+    const da = denseClouds.alphaAttr.array as Float32Array;
+    for (let i = 0; i < denseClouds.cloudTopics.length; i++) {
+      const mult =
+        activeTopicId === null
+          ? 1.0
+          : denseClouds.cloudTopics[i] === activeTopicId
+            ? 1.0
+            : 0.16;
+      da[i] = denseClouds.baseAlphas[i] * mult;
+    }
+    denseClouds.alphaAttr.needsUpdate = true;
+    denseClouds.syncStarOcclusion();
   };
 
   const setConstellationsVisible = (visible: boolean) => {
@@ -1823,6 +2095,10 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     asteroids.uniforms.uAsteroidOpacity.value = s.asteroids;
     darkClouds.uniforms.uDarkOpacity.value = s.darkClouds;
     darkClouds.uniforms.uNebulaScale.value = s.nebulaScale;
+    denseClouds.uniforms.uDenseOpacity.value = s.denseClouds;
+    denseClouds.uniforms.uNebulaScale.value = s.nebulaScale;
+    starUniforms.uDenseOcclusion.value = s.denseClouds;
+    starUniforms.uDenseScale.value = s.nebulaScale;
     cosmicSky.uniforms.uSkyBrightness.value = s.skyBrightness;
     bgStars.uniforms.uBgOpacity.value = s.bgStarsOpacity;
     baseLineOpacity = s.lineOpacity;
@@ -1848,6 +2124,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     bridgeDust.uniforms.uTime.value = elapsedSec;
     asteroids.uniforms.uTime.value = elapsedSec;
     darkClouds.uniforms.uTime.value = elapsedSec;
+    denseClouds.uniforms.uTime.value = elapsedSec;
     bridges.uniforms.uTime.value = elapsedSec;
     filaments.uniforms.uTime.value = elapsedSec;
     originUniforms.uHovered.value += (originHoveredTarget - originUniforms.uHovered.value) * 0.14;

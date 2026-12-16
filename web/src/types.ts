@@ -55,6 +55,7 @@ export interface VisualSettings {
   bridgeDust: number;
   asteroids: number;
   darkClouds: number;
+  denseClouds: number;
   skyBrightness: number;
   bgStarsOpacity: number;
   lineOpacity: number;
@@ -82,6 +83,7 @@ export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   bridgeDust: 1.0,
   asteroids: 1.0,
   darkClouds: 1.05,
+  denseClouds: 1.0,
   skyBrightness: 0.72,
   bgStarsOpacity: 0.95,
   lineOpacity: 0.0,

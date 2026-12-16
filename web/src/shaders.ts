@@ -11,6 +11,9 @@ uniform float uHoveredIndex;
 uniform float uSelectedIndex;
 uniform float uSizeScale;
 uniform float uMaxPointSize;
+uniform vec4 uDenseClouds[24];
+uniform float uDenseOcclusion;
+uniform float uDenseScale;
 
 varying vec3 vColor;
 varying float vAlpha;
@@ -37,8 +40,51 @@ void main() {
   gl_PointSize = pointSize;
   gl_Position = projectionMatrix * mvPosition;
 
-  vColor = aColor;
-  vAlpha = highlight > 0.5 ? 1.0 : aAlpha;
+  vec3 starCol = aColor;
+  float starAlpha = highlight > 0.5 ? 1.0 : aAlpha;
+
+  // True 3D foreground/background star occlusion + subtle interstellar reddening behind dense dust banks
+  if (uDenseOcclusion > 0.01 && highlight < 0.5) {
+    vec3 rayVec = position - cameraPosition;
+    float starDist = length(rayVec);
+    vec3 rayDir = rayVec / max(starDist, 0.001);
+    float transmit = 1.0;
+
+    for (int i = 0; i < 24; i++) {
+      vec4 c = uDenseClouds[i];
+      float cAlpha = fract(c.w);
+      if (cAlpha < 0.005) continue;
+      float baseRad = floor(c.w) * 0.1;
+
+      vec3 oc = c.xyz - cameraPosition;
+      float t = dot(oc, rayDir);
+      if (t <= 10.0) continue;
+
+      float nearFade = smoothstep(10.0, 34.0, t);
+      float rad = baseRad * uDenseScale * mix(0.76, 1.0, nearFade);
+      if (starDist <= t - rad * 0.45) continue;
+
+      vec3 perp = oc - rayDir * t;
+      float d2 = dot(perp, perp);
+      float r2 = rad * rad;
+      if (d2 < r2) {
+        float rn = sqrt(d2 / r2);
+        float behind = smoothstep(t - rad * 0.45, t + rad * 0.55, starDist);
+        float profile = pow(smoothstep(1.0, 0.08, rn), 1.45);
+        float block = clamp(profile * behind * nearFade * cAlpha * uDenseOcclusion * 0.94, 0.0, 0.94);
+        transmit *= (1.0 - block);
+      }
+    }
+
+    float ext = 1.0 - transmit;
+    starAlpha *= (1.0 - ext * 0.92);
+    // Real cosmic dust extinction: stars peering through dense wispy edges shift slightly warmer amber
+    vec3 reddened = starCol * vec3(1.12, 0.72, 0.50);
+    starCol = mix(starCol, reddened, smoothstep(0.14, 0.78, ext) * 0.62);
+  }
+
+  vColor = starCol;
+  vAlpha = starAlpha;
   vTwinkle = 0.88 + 0.12 * sin(uTime * 1.4 + aSeed * 6.2831);
   vHighlight = highlight;
   vPointSize = pointSize / max(uPixelRatio, 1.0);
@@ -851,6 +897,151 @@ void main() {
 
   float alpha = clamp(density * vEffAlpha, 0.0, 0.90);
   if (alpha < 0.004) discard;
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+// Sculpted dense semi-opaque colored cosmic dust banks (Carina / Pillars style) with directional self-shadowing
+export const DENSE_CLOUD_VERTEX_SHADER = /* glsl */ `
+attribute vec3 aCloudPos;
+attribute vec3 aLightPos;
+attribute vec3 aShadowCol;
+attribute vec3 aLitCol;
+attribute vec3 aRimCol;
+attribute float aCloudSize;
+attribute float aCloudAlpha;
+attribute float aCloudSeed;
+
+uniform float uTime;
+uniform float uDenseOpacity;
+uniform float uNebulaScale;
+
+varying vec2 vLocalPos;
+varying vec2 vAtlasUv;
+varying vec4 vTileBounds;
+varying vec2 vLightLocal;
+varying vec2 vLightUvStep;
+varying float vBacklight;
+varying vec3 vShadowCol;
+varying vec3 vLitCol;
+varying vec3 vRimCol;
+varying float vEffAlpha;
+varying float vMorph;
+
+void main() {
+  vec4 mvCenter = modelViewMatrix * vec4(aCloudPos, 1.0);
+  float viewZ = -mvCenter.z;
+  float nearFade = smoothstep(10.0, 34.0, viewZ);
+  float effAlpha = aCloudAlpha * nearFade * uDenseOpacity;
+
+  // Vertex-stage cull when behind camera, flown inside, dimmed out, or slider at 0
+  if (viewZ <= 10.0 || effAlpha < 0.005) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  float tileIdx = min(floor(aCloudSeed * 4.0), 3.0);
+  vec2 tileOrigin = vec2(mod(tileIdx, 2.0), floor(tileIdx * 0.5)) * 0.5;
+  float flipX = step(0.5, fract(aCloudSeed * 23.17));
+  float flipY = step(0.5, fract(aCloudSeed * 41.83));
+  vec2 fUv = vec2(mix(uv.x, 1.0 - uv.x, flipX), mix(uv.y, 1.0 - uv.y, flipY));
+
+  vTileBounds = vec4(tileOrigin + 0.004, tileOrigin + 0.496);
+  vAtlasUv = tileOrigin + (0.004 + fUv * 0.492);
+  vLocalPos = (uv - 0.5) * 2.0;
+
+  float spin = (fract(aCloudSeed * 15.73) - 0.5) * 0.012;
+  float ang = aCloudSeed * 6.28318 + uTime * spin;
+  float c = cos(ang);
+  float s = sin(ang);
+  // Subtle organic elongation so dust banks read as sculpted cosmic tendrils rather than round puffs
+  float stretch = 1.18 + fract(aCloudSeed * 37.9) * 0.42;
+  vec2 shaped = vec2(position.x * stretch, position.y / sqrt(stretch));
+  vec2 rot = vec2(shaped.x * c - shaped.y * s, shaped.x * s + shaped.y * c);
+
+  // Project 3D light direction into billboard's local rotated UV frame for volumetric self-shadowing
+  vec3 lightWorld = normalize(aLightPos - aCloudPos + vec3(0.0001));
+  vec3 lightView = normalize(mat3(viewMatrix) * lightWorld);
+  vec2 lightLocal = vec2(
+    lightView.x * c + lightView.y * s,
+    -lightView.x * s + lightView.y * c
+  );
+  float lLen = length(lightLocal);
+  vec2 lightDir2D = lLen > 0.02 ? lightLocal / lLen : vec2(0.0, 1.0);
+
+  vLightLocal = lightDir2D;
+  vec2 lightUvDir = vec2(
+    flipX > 0.5 ? -lightDir2D.x : lightDir2D.x,
+    flipY > 0.5 ? -lightDir2D.y : lightDir2D.y
+  );
+  vLightUvStep = lightUvDir * 0.028;
+  vBacklight = clamp(-lightView.z * 0.5 + 0.5, 0.0, 1.0);
+
+  vShadowCol = aShadowCol;
+  vLitCol = aLitCol;
+  vRimCol = aRimCol;
+  vEffAlpha = effAlpha;
+  vMorph = 0.5 + 0.5 * sin(uTime * 0.09 + aCloudSeed * 6.28318);
+
+  float nearTaper = mix(0.76, 1.0, nearFade);
+  mvCenter.xy += rot * aCloudSize * uNebulaScale * nearTaper;
+  gl_Position = projectionMatrix * mvCenter;
+}
+`;
+
+export const DENSE_CLOUD_FRAGMENT_SHADER = /* glsl */ `
+uniform sampler2D uCloudAtlas;
+
+varying vec2 vLocalPos;
+varying vec2 vAtlasUv;
+varying vec4 vTileBounds;
+varying vec2 vLightLocal;
+varying vec2 vLightUvStep;
+varying float vBacklight;
+varying vec3 vShadowCol;
+varying vec3 vLitCol;
+varying vec3 vRimCol;
+varying float vEffAlpha;
+varying float vMorph;
+
+void main() {
+  float r2 = dot(vLocalPos, vLocalPos);
+  if (r2 > 1.0) discard;
+  float r = sqrt(r2);
+
+  // Tap 1: dense cloud shape; Tap 2: offset toward light source for volumetric 3D ridge self-shadowing
+  vec2 s0 = texture2D(uCloudAtlas, vAtlasUv).ba;
+  float f = mix(s0.x, s0.y, vMorph);
+
+  vec2 uvLight = clamp(vAtlasUv + vLightUvStep, vTileBounds.xy, vTileBounds.zw);
+  vec2 s1 = texture2D(uCloudAtlas, uvLight).ba;
+  float fLight = mix(s1.x, s1.y, vMorph);
+
+  // Warp the radial envelope with FBM so cloud silhouettes shred organically (zero circular outlines)
+  float rWarped = clamp(r + (0.52 - f) * 0.58, 0.0, 1.0);
+  float radial = pow(smoothstep(1.0, 0.02, rWarped), 1.75) * smoothstep(1.0, 0.72, r);
+  float body = smoothstep(0.20, 0.80, f);
+  float density = radial * body;
+  if (density < 0.025) discard;
+
+  float thickness = smoothstep(0.10, 0.68, density);
+
+  // Directional self-shadowing: thick cores stay velvety dark; light-facing FBM ridges pick up moody hue
+  float ridgeSlope = clamp((f - fLight) * 4.5, -0.4, 1.0);
+  float ridgeLight = clamp(0.32 + ridgeSlope * 0.75, 0.0, 1.0);
+  float macroLight = clamp(0.38 + dot(vLocalPos, vLightLocal) * 0.52, 0.0, 1.0);
+  float lit = mix(ridgeLight, macroLight, 0.40) * (0.30 + 0.70 * (1.0 - thickness * 0.68));
+
+  // Directional ionized ridge glint strictly on light-facing internal folds (no donut border ring)
+  float facing = pow(clamp(dot(vLocalPos / max(r, 0.001), vLightLocal) * 0.5 + 0.5, 0.0, 1.0), 2.0);
+  float ridgeCrest = smoothstep(0.02, 0.24, f - fLight) * smoothstep(0.06, 0.35, density) * (1.0 - thickness * 0.65);
+  float rim = ridgeCrest * facing * (0.55 + 0.45 * vBacklight);
+
+  vec3 col = mix(vShadowCol, vLitCol, lit) + vRimCol * rim * 0.42;
+
+  // Dense core smoothly obstructs 75-92% of background glow while outer plumes stay feathery and translucent
+  float alpha = clamp(smoothstep(0.025, 0.74, density) * vEffAlpha, 0.0, 0.92);
+  if (alpha < 0.005) discard;
   gl_FragColor = vec4(col, alpha);
 }
 `;

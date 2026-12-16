@@ -31,6 +31,7 @@ const KNOBS: KnobDef[] = [
   { key: "bridgeDust", label: "Bridge dust stream", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
   { key: "asteroids", label: "Asteroid debris", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
   { key: "darkClouds", label: "Dark dust clouds", min: 0.0, max: 2.0, step: 0.05, group: "Atmosphere" },
+  { key: "denseClouds", label: "Dense dust banks", min: 0.0, max: 2.0, step: 0.05, group: "Atmosphere" },
   { key: "skyBrightness", label: "Cosmic sky", min: 0.0, max: 2.5, step: 0.05, group: "Atmosphere" },
   { key: "bgStarsOpacity", label: "Deep-field stars", min: 0.0, max: 2.0, step: 0.05, group: "Atmosphere" },
   { key: "lineOpacity", label: "Bridge lines", min: 0.0, max: 0.6, step: 0.01, group: "Atmosphere" },
