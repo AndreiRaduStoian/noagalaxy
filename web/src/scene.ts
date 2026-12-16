@@ -44,6 +44,11 @@ export const OVERVIEW_POS = new THREE.Vector3(0, 62, 168);
 export const OVERVIEW_TARGET = new THREE.Vector3(0, 0, 0);
 export const INTRO_START_POS = new THREE.Vector3(0, 80, 240);
 
+export function getOverviewPos(aspect: number): THREE.Vector3 {
+  const pull = aspect < 0.9 ? THREE.MathUtils.clamp(0.9 / Math.max(aspect, 0.42), 1, 1.55) : 1;
+  return OVERVIEW_POS.clone().multiplyScalar(pull);
+}
+
 interface CameraFlight {
   startPos: THREE.Vector3;
   endPos: THREE.Vector3;
@@ -73,6 +78,7 @@ export interface GalaxyScene {
   applyFilter(matchMask: Uint8Array | null, activeTopicId: number | null): void;
   setConstellationsVisible(visible: boolean): void;
   setVisualSettings(settings: VisualSettings): void;
+  setVerticalViewOffset(offsetPx: number): void;
   findNearestInConstellation(starId: number, visited: Set<number>): number;
 }
 
@@ -1368,8 +1374,8 @@ function buildStarFilaments(data: GalaxyData): StarFilamentLayer {
 }
 
 export function createGalaxyScene(container: HTMLElement, data: GalaxyData): GalaxyScene {
-  const width = container.clientWidth || window.innerWidth;
-  const height = container.clientHeight || window.innerHeight;
+  let viewW = container.clientWidth || window.innerWidth;
+  let viewH = container.clientHeight || window.innerHeight;
   const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
 
   const renderer = new THREE.WebGLRenderer({
@@ -1378,28 +1384,30 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     powerPreference: "high-performance",
   });
   renderer.setPixelRatio(pixelRatio);
-  renderer.setSize(width, height);
+  renderer.setSize(viewW, viewH);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = DEFAULT_VISUAL_SETTINGS.exposure;
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
 
-  const camera = new THREE.PerspectiveCamera(48, width / height, 0.5, 1200);
-  camera.position.copy(INTRO_START_POS);
+  const initAspect = viewW / Math.max(viewH, 1);
+  const initPull = initAspect < 0.9 ? THREE.MathUtils.clamp(0.9 / Math.max(initAspect, 0.42), 1, 1.55) : 1;
+  const camera = new THREE.PerspectiveCamera(48, initAspect, 0.5, 1200);
+  camera.position.copy(INTRO_START_POS).multiplyScalar(initPull);
 
   const composerTarget = new THREE.WebGLRenderTarget(
-    Math.floor(width * pixelRatio),
-    Math.floor(height * pixelRatio),
+    Math.floor(viewW * pixelRatio),
+    Math.floor(viewH * pixelRatio),
     { type: THREE.HalfFloatType },
   );
   const composer = new EffectComposer(renderer, composerTarget);
   composer.setPixelRatio(pixelRatio);
-  composer.setSize(width, height);
+  composer.setSize(viewW, viewH);
   composer.addPass(new RenderPass(scene, camera));
   const bloomPass = new MipBloomPass(
-    Math.floor(width * pixelRatio),
-    Math.floor(height * pixelRatio),
+    Math.floor(viewW * pixelRatio),
+    Math.floor(viewH * pixelRatio),
     {
       strength: DEFAULT_VISUAL_SETTINGS.bloomStrength,
       radius: DEFAULT_VISUAL_SETTINGS.bloomRadius,
@@ -1417,11 +1425,11 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   controls.autoRotate = true;
   controls.autoRotateSpeed = 0.14;
   controls.minDistance = 8;
-  controls.maxDistance = 280;
+  controls.maxDistance = initAspect < 0.9 ? 360 : 280;
   controls.target.copy(OVERVIEW_TARGET);
 
   // Layer 1: Pre-baked deep-space cosmic skybox cubemap (1024 on desktop, 512 on compact screens)
-  const skyCubeSize = Math.max(width, height) * pixelRatio >= 1600 ? 1024 : 512;
+  const skyCubeSize = Math.max(viewW, viewH) * pixelRatio >= 1600 ? 1024 : 512;
   const cosmicSky = buildCosmicSky(renderer, skyCubeSize);
   scene.add(cosmicSky.mesh);
 
@@ -1570,6 +1578,9 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   let starTrail: number[] = [];
   let filamentFadeTarget = 0;
   let bridgeDimFactor = 1;
+  let targetViewOffsetY = 0;
+  let currentViewOffsetY = 0;
+  let appliedViewOffsetY = 0;
 
   const pauseAutoRotateTemporarily = () => {
     controls.autoRotate = false;
@@ -1612,7 +1623,8 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     const dir = camera.position.clone().sub(p);
     if (dir.lengthSq() < 0.01) dir.set(0, 0.35, 1);
     dir.normalize();
-    const targetPos = p.clone().addScaledVector(dir, 16).add(new THREE.Vector3(0, 1.8, 0));
+    const dist = viewW <= 760 ? 19 : 16;
+    const targetPos = p.clone().addScaledVector(dir, dist).add(new THREE.Vector3(0, 1.8, 0));
     flyTo(targetPos, p, 1300);
   };
 
@@ -1620,9 +1632,10 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     const center = new THREE.Vector3(cluster.x, cluster.y, cluster.z);
     const outward =
       center.lengthSq() > 1 ? center.clone().normalize() : new THREE.Vector3(0, 0.3, 1);
+    const dist = viewW < viewH ? 64 : 52;
     const targetPos = center
       .clone()
-      .addScaledVector(outward, 52)
+      .addScaledVector(outward, dist)
       .add(new THREE.Vector3(0, 18, 0));
     flyTo(targetPos, center, 1400);
   };
@@ -1636,7 +1649,11 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   };
 
   const resetCamera = () => {
-    flyTo(OVERVIEW_POS, OVERVIEW_TARGET, 1400);
+    flyTo(getOverviewPos(viewW / Math.max(viewH, 1)), OVERVIEW_TARGET, 1400);
+  };
+
+  const setVerticalViewOffset = (offsetPx: number) => {
+    targetViewOffsetY = offsetPx;
   };
 
   // Picking via 2-level CSR 3D spatial grid (< 0.1 ms/frame vs linear 100k raycast)
@@ -1856,6 +1873,19 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
       if (t >= 1) flight = null;
     }
 
+    // Smooth vertical frustum shift on mobile so selected stars sit cleanly above the bottom card
+    currentViewOffsetY += (targetViewOffsetY - currentViewOffsetY) * 0.14;
+    if (Math.abs(currentViewOffsetY - appliedViewOffsetY) > 0.25) {
+      if (Math.abs(currentViewOffsetY) < 0.3 && targetViewOffsetY === 0) {
+        currentViewOffsetY = 0;
+        appliedViewOffsetY = 0;
+        camera.clearViewOffset();
+      } else {
+        appliedViewOffsetY = currentViewOffsetY;
+        camera.setViewOffset(viewW, viewH, 0, appliedViewOffsetY, viewW, viewH);
+      }
+    }
+
     controls.update();
   };
 
@@ -1864,15 +1894,21 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   };
 
   const resize = () => {
-    const w = container.clientWidth || window.innerWidth;
-    const h = container.clientHeight || window.innerHeight;
+    viewW = container.clientWidth || window.innerWidth;
+    viewH = container.clientHeight || window.innerHeight;
     const pr = Math.min(window.devicePixelRatio || 1, 2);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
+    const aspect = viewW / Math.max(viewH, 1);
+    controls.maxDistance = aspect < 0.9 ? 360 : 280;
+    if (appliedViewOffsetY !== 0) {
+      camera.setViewOffset(viewW, viewH, 0, appliedViewOffsetY, viewW, viewH);
+    } else {
+      camera.aspect = aspect;
+      camera.updateProjectionMatrix();
+    }
     renderer.setPixelRatio(pr);
-    renderer.setSize(w, h);
+    renderer.setSize(viewW, viewH);
     composer.setPixelRatio(pr);
-    composer.setSize(w, h);
+    composer.setSize(viewW, viewH);
     starUniforms.uPixelRatio.value = pr;
     bgStars.uniforms.uPixelRatio.value = pr;
     bridgeDust.uniforms.uPixelRatio.value = pr;
@@ -1898,6 +1934,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     applyFilter,
     setConstellationsVisible,
     setVisualSettings,
+    setVerticalViewOffset,
     findNearestInConstellation,
   };
 }

@@ -1,6 +1,6 @@
 import "./style.css";
 import { createDebugPanel } from "./debug";
-import { createGalaxyScene, OVERVIEW_POS, OVERVIEW_TARGET } from "./scene";
+import { createGalaxyScene, getOverviewPos, OVERVIEW_TARGET } from "./scene";
 import type { Cluster, GalaxyData, PickResult, Star } from "./types";
 import { createPreloader, createUI } from "./ui";
 
@@ -306,6 +306,13 @@ async function bootstrap(): Promise<void> {
     ui.setSearchMeta(hasSearch ? matchCount : null);
   }
 
+  let viewportW = app.clientWidth || window.innerWidth;
+  let viewportH = app.clientHeight || window.innerHeight;
+
+  function syncMobileViewOffset(): void {
+    scene.setVerticalViewOffset(ui.getMobileCardShiftPx(viewportW, viewportH));
+  }
+
   function selectStar(index: number): void {
     if (ui.isLetterOpen()) ui.closeLetter();
     selectedStarIdx = index;
@@ -318,6 +325,7 @@ async function bootstrap(): Promise<void> {
     cardNeedsHydration = star === null;
     const topicId = data.topicIds[index];
     ui.showStarCard(star, clusterMap.get(topicId), topicId);
+    syncMobileViewOffset();
   }
 
   function clearSelection(): void {
@@ -326,6 +334,7 @@ async function bootstrap(): Promise<void> {
     visitedStars.clear();
     scene.setSelectedIndex(-1);
     ui.hideStarCard();
+    syncMobileViewOffset();
     if (!ui.isLetterOpen()) scene.setAutoRotateLocked(false);
   }
 
@@ -334,6 +343,7 @@ async function bootstrap(): Promise<void> {
     visitedStars.clear();
     scene.setSelectedIndex(-1);
     ui.hideStarCard();
+    syncMobileViewOffset();
     ui.hideTooltip();
     scene.setAutoRotateLocked(true);
     scene.flyToOrigin();
@@ -390,6 +400,7 @@ async function bootstrap(): Promise<void> {
         cardNeedsHydration = false;
         const topicId = data.topicIds[selectedStarIdx];
         ui.showStarCard(stars[selectedStarIdx], clusterMap.get(topicId), topicId);
+        syncMobileViewOffset();
       }
       if (searchQuery.length > 0) {
         recomputeFilter();
@@ -508,17 +519,17 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  let viewportW = app.clientWidth || window.innerWidth;
-  let viewportH = app.clientHeight || window.innerHeight;
   window.addEventListener("resize", () => {
     viewportW = app.clientWidth || window.innerWidth;
     viewportH = app.clientHeight || window.innerHeight;
+    ui.invalidateLabelSizes();
     scene.resize();
+    syncMobileViewOffset();
   });
 
   // Gentle intro camera glide immediately after ~1.4 MB binary boot
   ui.hidePreloader();
-  scene.flyTo(OVERVIEW_POS, OVERVIEW_TARGET, 2000);
+  scene.flyTo(getOverviewPos(viewportW / Math.max(viewportH, 1)), OVERVIEW_TARGET, 2000);
 
   const startMs = performance.now();
   const animate = (nowMs: number) => {
@@ -526,7 +537,7 @@ async function bootstrap(): Promise<void> {
     const elapsedSec = (nowMs - startMs) * 0.001;
     scene.update(elapsedSec, nowMs);
     scene.render();
-    ui.updateClusterLabels(scene.camera, viewportW, viewportH, activeTopicId);
+    ui.updateClusterLabels(scene.camera, viewportW, viewportH, activeTopicId, selectedStarIdx >= 0);
   };
   requestAnimationFrame(animate);
 }

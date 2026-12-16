@@ -32,6 +32,8 @@ export interface GalaxyUI {
   hideTooltip(): void;
   showStarCard(star: Star | null, cluster: Cluster | undefined, fallbackTopicId?: number): void;
   hideStarCard(): void;
+  getMobileCardShiftPx(viewportW: number, viewportH: number): number;
+  invalidateLabelSizes(): void;
   openLetter(): void;
   closeLetter(): void;
   isLetterOpen(): boolean;
@@ -40,6 +42,7 @@ export interface GalaxyUI {
     width: number,
     height: number,
     activeTopicId: number | null,
+    cardOpen?: boolean,
   ): void;
   hidePreloader(): void;
 }
@@ -127,7 +130,22 @@ export function createUI(
   labelsLayer.className = "cluster-labels";
   root.appendChild(labelsLayer);
 
-  const labelEls: { cluster: Cluster; el: HTMLButtonElement; vec: THREE.Vector3 }[] = [];
+  interface LabelEntry {
+    cluster: Cluster;
+    el: HTMLButtonElement;
+    vec: THREE.Vector3;
+    w: number;
+    h: number;
+    px: number;
+    py: number;
+    dist: number;
+    inBounds: boolean;
+    priority: number;
+    vis: number;
+    shown: boolean;
+  }
+
+  const labelEls: LabelEntry[] = [];
   for (const cluster of clusters) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -149,8 +167,29 @@ export function createUI(
       cluster,
       el: btn,
       vec: new THREE.Vector3(cluster.x, cluster.y, cluster.z),
+      w: 0,
+      h: 0,
+      px: 0,
+      py: 0,
+      dist: 0,
+      inBounds: false,
+      priority: 0,
+      vis: 0,
+      shown: false,
     });
   }
+
+  let labelsNeedMeasure = true;
+  let lastMeasuredMobile: boolean | null = null;
+  const measureLabelSizes = () => {
+    for (const item of labelEls) {
+      item.w = item.el.offsetWidth || 96;
+      item.h = item.el.offsetHeight || 24;
+    }
+    labelsNeedMeasure = false;
+  };
+  const sortedLabels = [...labelEls];
+  const placedRects: { x0: number; y0: number; x1: number; y1: number }[] = [];
 
   // Top-left title & live counter
   const header = document.createElement("header");
@@ -555,6 +594,20 @@ export function createUI(
       card.classList.remove("is-open");
     },
 
+    getMobileCardShiftPx(viewportW, viewportH) {
+      if (viewportW > 760 || !card.classList.contains("is-open")) return 0;
+      const bottomPx = parseFloat(window.getComputedStyle(card).bottom) || 66;
+      const cardH = card.offsetHeight || 210;
+      const cardTop = viewportH - bottomPx - cardH;
+      const headerBottom = Math.max(header.getBoundingClientRect().bottom + 10, 68);
+      const skyCenterY = (headerBottom + cardTop) * 0.5;
+      return Math.max(0, Math.min(viewportH * 0.34, viewportH * 0.5 - skyCenterY));
+    },
+
+    invalidateLabelSizes() {
+      labelsNeedMeasure = true;
+    },
+
     openLetter() {
       letterOpen = true;
       modal.classList.add("is-open");
@@ -569,32 +622,99 @@ export function createUI(
       return letterOpen;
     },
 
-    updateClusterLabels(camera, width, height, activeTopicId) {
+    updateClusterLabels(camera, width, height, activeTopicId, cardOpen = false) {
       if (!overlaysVisible) return;
 
+      const isMobile = width <= 760;
+      if (labelsNeedMeasure || lastMeasuredMobile !== isMobile) {
+        measureLabelSizes();
+        lastMeasuredMobile = isMobile;
+      }
+
+      const hideAllForMobileCard = isMobile && cardOpen;
+      const padX = isMobile ? 12 : 4;
+      const padY = isMobile ? 12 : 3;
+      const edgePad = isMobile ? 6 : 4;
+      const topSafe = isMobile ? 14 : 12;
+      const bottomSafe = height - (isMobile ? 72 : 84);
+      const brandRight = isMobile ? 156 : 196;
+      const brandBottom = isMobile ? 74 : 88;
+      const farStart = width < height ? 235 : 175;
+      const farEnd = width < height ? 350 : 275;
+
+      // Pass 1: project all clusters and score priority (active cluster -> large/front clusters + hysteresis)
       for (const item of labelEls) {
         proj.copy(item.vec).project(camera);
+        item.px = (proj.x * 0.5 + 0.5) * width;
+        item.py = (-proj.y * 0.5 + 0.5) * height;
+        item.dist = camera.position.distanceTo(item.vec);
 
-        if (proj.z > 1 || proj.x < -1.12 || proj.x > 1.12 || proj.y < -1.12 || proj.y > 1.12) {
-          item.el.style.opacity = "0";
-          item.el.style.pointerEvents = "none";
-          continue;
+        const hw = item.w * 0.5;
+        const hh = item.h * 0.5;
+        const hitsBrand = item.px - hw < brandRight && item.py - hh < brandBottom;
+        const offEdge =
+          proj.z > 1 ||
+          item.px - hw < edgePad ||
+          item.px + hw > width - edgePad ||
+          item.py - hh < topSafe ||
+          item.py + hh > bottomSafe;
+
+        item.inBounds = !hideAllForMobileCard && !offEdge && !hitsBrand;
+
+        const isActive = activeTopicId !== null && activeTopicId === item.cluster.topic_id;
+        const countNorm = Math.min(1, item.cluster.count / 5200);
+        const distNorm = 1 - Math.min(1, item.dist / 320);
+        item.priority = isActive
+          ? 100
+          : countNorm * 0.55 + distNorm * 0.45 + (item.shown ? 0.16 : 0);
+      }
+
+      // Pass 2: greedy 2D AABB decluttering so pills never pile up or block the galaxy
+      sortedLabels.sort((a, b) => b.priority - a.priority);
+      placedRects.length = 0;
+
+      for (const item of sortedLabels) {
+        let targetOpacity = 0;
+        let placed = false;
+
+        if (item.inBounds) {
+          const hw = item.w * 0.5 + padX;
+          const hh = item.h * 0.5 + padY;
+          const x0 = item.px - hw;
+          const y0 = item.py - hh;
+          const x1 = item.px + hw;
+          const y1 = item.py + hh;
+
+          let overlaps = false;
+          for (let i = 0; i < placedRects.length; i++) {
+            const r = placedRects[i];
+            if (x0 < r.x1 && x1 > r.x0 && y0 < r.y1 && y1 > r.y0) {
+              overlaps = true;
+              break;
+            }
+          }
+
+          if (!overlaps) {
+            placed = true;
+            placedRects.push({ x0, y0, x1, y1 });
+            const nearFade = THREE.MathUtils.smoothstep(item.dist, 16, 40);
+            const farFade = 1 - THREE.MathUtils.smoothstep(item.dist, farStart, farEnd) * 0.48;
+            targetOpacity = nearFade * farFade * (isMobile ? 0.84 : 0.88);
+            if (activeTopicId !== null && activeTopicId !== item.cluster.topic_id) {
+              targetOpacity *= 0.25;
+            }
+          }
         }
 
-        const dist = camera.position.distanceTo(item.vec);
-        const nearFade = THREE.MathUtils.smoothstep(dist, 16, 40);
-        const farFade = 1 - THREE.MathUtils.smoothstep(dist, 175, 275) * 0.55;
-        let opacity = nearFade * farFade * 0.88;
-        if (activeTopicId !== null && activeTopicId !== item.cluster.topic_id) {
-          opacity *= 0.25;
+        item.shown = placed && targetOpacity > 0.12;
+        item.vis += (targetOpacity - item.vis) * 0.22;
+        if (item.vis < 0.004 && targetOpacity === 0) item.vis = 0;
+
+        if (item.vis > 0) {
+          item.el.style.transform = `translate3d(${item.px.toFixed(1)}px, ${item.py.toFixed(1)}px, 0) translate(-50%, -50%)`;
         }
-
-        const px = (proj.x * 0.5 + 0.5) * width;
-        const py = (-proj.y * 0.5 + 0.5) * height;
-
-        item.el.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -50%)`;
-        item.el.style.opacity = opacity.toFixed(3);
-        item.el.style.pointerEvents = opacity > 0.14 ? "auto" : "none";
+        item.el.style.opacity = item.vis.toFixed(3);
+        item.el.style.pointerEvents = item.vis > 0.2 ? "auto" : "none";
       }
     },
 
