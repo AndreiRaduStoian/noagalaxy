@@ -162,7 +162,7 @@ async function bootstrap(): Promise<void> {
   const scene = createGalaxyScene(app, data);
   const canvas = scene.renderer.domElement;
 
-  createDebugPanel(app, (settings) => scene.setVisualSettings(settings));
+  const debugPanel = createDebugPanel(app, (settings) => scene.setVisualSettings(settings));
 
   let activeTopicId: number | null = null;
   let searchQuery = "";
@@ -537,6 +537,7 @@ async function bootstrap(): Promise<void> {
     const elapsedSec = (nowMs - startMs) * 0.001;
     scene.update(elapsedSec, nowMs);
     scene.render();
+    debugPanel.updateCamera(scene.camera.position, scene.controls.target);
     ui.updateClusterLabels(scene.camera, viewportW, viewportH, activeTopicId, selectedStarIdx >= 0);
   };
   requestAnimationFrame(animate);

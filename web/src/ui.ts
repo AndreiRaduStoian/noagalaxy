@@ -139,6 +139,7 @@ export function createUI(
     px: number;
     py: number;
     dist: number;
+    scale: number;
     inBounds: boolean;
     priority: number;
     vis: number;
@@ -172,6 +173,7 @@ export function createUI(
       px: 0,
       py: 0,
       dist: 0,
+      scale: 1,
       inBounds: false,
       priority: 0,
       vis: 0,
@@ -639,18 +641,26 @@ export function createUI(
       const bottomSafe = height - (isMobile ? 72 : 84);
       const brandRight = isMobile ? 156 : 196;
       const brandBottom = isMobile ? 74 : 88;
-      const farStart = width < height ? 235 : 175;
-      const farEnd = width < height ? 350 : 275;
+      const isPortrait = width < height;
+      const farStart = isPortrait ? 235 : 175;
+      const farEnd = isPortrait ? 350 : 275;
+      const scaleNear = isPortrait ? 130 : 75;
+      const scaleFar = isPortrait ? 330 : 250;
 
-      // Pass 1: project all clusters and score priority (active cluster -> large/front clusters + hysteresis)
+      // Pass 1: project all clusters and apply 3D perspective distance scaling
       for (const item of labelEls) {
         proj.copy(item.vec).project(camera);
         item.px = (proj.x * 0.5 + 0.5) * width;
         item.py = (-proj.y * 0.5 + 0.5) * height;
         item.dist = camera.position.distanceTo(item.vec);
 
-        const hw = item.w * 0.5;
-        const hh = item.h * 0.5;
+        const isActive = activeTopicId !== null && activeTopicId === item.cluster.topic_id;
+        const tScale = THREE.MathUtils.clamp((item.dist - scaleNear) / (scaleFar - scaleNear), 0, 1);
+        const distScale = THREE.MathUtils.lerp(1.0, 0.62, tScale);
+        item.scale = isActive ? Math.max(distScale, 0.94) : distScale;
+
+        const hw = item.w * item.scale * 0.5;
+        const hh = item.h * item.scale * 0.5;
         const hitsBrand = item.px - hw < brandRight && item.py - hh < brandBottom;
         const offEdge =
           proj.z > 1 ||
@@ -661,7 +671,6 @@ export function createUI(
 
         item.inBounds = !hideAllForMobileCard && !offEdge && !hitsBrand;
 
-        const isActive = activeTopicId !== null && activeTopicId === item.cluster.topic_id;
         const countNorm = Math.min(1, item.cluster.count / 5200);
         const distNorm = 1 - Math.min(1, item.dist / 320);
         item.priority = isActive
@@ -669,17 +678,18 @@ export function createUI(
           : countNorm * 0.55 + distNorm * 0.45 + (item.shown ? 0.16 : 0);
       }
 
-      // Pass 2: greedy 2D AABB decluttering so pills never pile up or block the galaxy
+      // Pass 2: greedy 2D AABB decluttering using scaled pill sizes so labels never pile up
       sortedLabels.sort((a, b) => b.priority - a.priority);
       placedRects.length = 0;
 
       for (const item of sortedLabels) {
         let targetOpacity = 0;
         let placed = false;
+        const isActive = activeTopicId !== null && activeTopicId === item.cluster.topic_id;
 
         if (item.inBounds) {
-          const hw = item.w * 0.5 + padX;
-          const hh = item.h * 0.5 + padY;
+          const hw = item.w * item.scale * 0.5 + padX;
+          const hh = item.h * item.scale * 0.5 + padY;
           const x0 = item.px - hw;
           const y0 = item.py - hh;
           const x1 = item.px + hw;
@@ -700,7 +710,7 @@ export function createUI(
             const nearFade = THREE.MathUtils.smoothstep(item.dist, 16, 40);
             const farFade = 1 - THREE.MathUtils.smoothstep(item.dist, farStart, farEnd) * 0.48;
             targetOpacity = nearFade * farFade * (isMobile ? 0.84 : 0.88);
-            if (activeTopicId !== null && activeTopicId !== item.cluster.topic_id) {
+            if (activeTopicId !== null && !isActive) {
               targetOpacity *= 0.25;
             }
           }
@@ -711,7 +721,10 @@ export function createUI(
         if (item.vis < 0.004 && targetOpacity === 0) item.vis = 0;
 
         if (item.vis > 0) {
-          item.el.style.transform = `translate3d(${item.px.toFixed(1)}px, ${item.py.toFixed(1)}px, 0) translate(-50%, -50%)`;
+          item.el.style.transform = `translate3d(${item.px.toFixed(1)}px, ${item.py.toFixed(1)}px, 0) translate(-50%, -50%) scale(${item.scale.toFixed(3)})`;
+          item.el.style.zIndex = isActive
+            ? "501"
+            : String(Math.max(1, Math.round(500 - Math.min(490, item.dist))));
         }
         item.el.style.opacity = item.vis.toFixed(3);
         item.el.style.pointerEvents = item.vis > 0.2 ? "auto" : "none";

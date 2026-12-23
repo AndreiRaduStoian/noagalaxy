@@ -165,8 +165,8 @@ canvas {
   left: 0;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 9px 3px 7px;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.06);
   background: rgba(6, 9, 18, 0.42);
@@ -174,7 +174,7 @@ canvas {
   -webkit-backdrop-filter: blur(6px);
   color: rgba(238, 241, 248, 0.84);
   font-family: var(--font-serif);
-  font-size: 0.96rem;
+  font-size: 0.84rem;
   font-weight: 500;
   letter-spacing: 0.03em;
   white-space: nowrap;
@@ -191,8 +191,8 @@ canvas {
 }
 
 .cluster-label-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--cluster-color);
   box-shadow: 0 0 8px var(--cluster-color);
@@ -823,9 +823,9 @@ canvas {
   }
 
   .cluster-label {
-    font-size: 0.78rem;
-    padding: 2px 7px 2px 5px;
-    gap: 5px;
+    font-size: 0.74rem;
+    padding: 2px 6px 2px 5px;
+    gap: 4px;
     background: rgba(6, 9, 18, 0.34);
     border-color: rgba(255, 255, 255, 0.065);
     text-shadow: 0 1px 6px rgba(3, 5, 12, 0.95);
@@ -962,6 +962,62 @@ canvas {
 
 .debug-group:first-child {
   margin-top: 2px;
+}
+
+.debug-cam {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--glass-border);
+  margin-bottom: 4px;
+}
+
+.debug-cam-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+
+.debug-cam-head .debug-group {
+  margin-top: 0;
+}
+
+.debug-cam-copy {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 214, 165, 0.1);
+  color: var(--accent-gold);
+  font-family: var(--font-sans);
+  font-size: 0.64rem;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.debug-cam-copy:hover {
+  background: rgba(255, 214, 165, 0.2);
+  border-color: rgba(255, 214, 165, 0.35);
+}
+
+.debug-cam-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.debug-cam-row code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.68rem;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
 }
 
 .debug-row {

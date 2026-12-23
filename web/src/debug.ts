@@ -1,3 +1,4 @@
+import type * as THREE from "three";
 import { DEFAULT_VISUAL_SETTINGS, type VisualSettings } from "./types";
 
 interface KnobDef {
@@ -39,10 +40,16 @@ const KNOBS: KnobDef[] = [
   { key: "exposure", label: "Exposure", min: 0.5, max: 2.0, step: 0.05, group: "Tone" },
 ];
 
+export interface DebugPanel {
+  toggle(): void;
+  setOpen(open: boolean): void;
+  updateCamera(pos: THREE.Vector3, target: THREE.Vector3): void;
+}
+
 export function createDebugPanel(
   root: HTMLElement,
   onChange: (settings: VisualSettings) => void,
-): { toggle(): void; setOpen(open: boolean): void } {
+): DebugPanel {
   const state: VisualSettings = { ...DEFAULT_VISUAL_SETTINGS };
   let isOpen = new URLSearchParams(window.location.search).has("debug");
 
@@ -64,6 +71,47 @@ export function createDebugPanel(
 
   const body = document.createElement("div");
   body.className = "debug-body";
+
+  // Live camera telemetry box for finding exact overview / intro landing coordinates
+  const camBox = document.createElement("div");
+  camBox.className = "debug-cam";
+  camBox.innerHTML = `
+    <div class="debug-cam-head">
+      <span class="debug-group">Camera</span>
+      <button type="button" class="debug-cam-copy">Copy cam</button>
+    </div>
+    <div class="debug-cam-row"><span>Pos</span><code class="debug-cam-pos">0.0, 0.0, 0.0</code></div>
+    <div class="debug-cam-row"><span>Target</span><code class="debug-cam-target">0.0, 0.0, 0.0</code></div>
+    <div class="debug-cam-row"><span>Dist</span><code class="debug-cam-dist">0.0</code></div>
+  `;
+  const camPosEl = camBox.querySelector(".debug-cam-pos") as HTMLElement;
+  const camTargetEl = camBox.querySelector(".debug-cam-target") as HTMLElement;
+  const camDistEl = camBox.querySelector(".debug-cam-dist") as HTMLElement;
+  const camCopyBtn = camBox.querySelector(".debug-cam-copy") as HTMLButtonElement;
+
+  let lastPos = [0, 0, 0];
+  let lastTarget = [0, 0, 0];
+  let lastDist = 0;
+
+  const fmtVec = (v: number[]) => `${v[0].toFixed(1)}, ${v[1].toFixed(1)}, ${v[2].toFixed(1)}`;
+  camCopyBtn.addEventListener("click", async () => {
+    const snippet = [
+      `export const OVERVIEW_POS = new THREE.Vector3(${fmtVec(lastPos)});`,
+      `export const OVERVIEW_TARGET = new THREE.Vector3(${fmtVec(lastTarget)});`,
+      `// dist: ${lastDist.toFixed(1)}`,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(snippet);
+      camCopyBtn.textContent = "Copied!";
+    } catch {
+      console.log(snippet);
+      camCopyBtn.textContent = "Logged";
+    }
+    window.setTimeout(() => {
+      camCopyBtn.textContent = "Copy cam";
+    }, 1200);
+  });
+  body.appendChild(camBox);
 
   const inputs = new Map<keyof VisualSettings, { input: HTMLInputElement; val: HTMLSpanElement }>();
   let currentGroup = "";
@@ -173,7 +221,17 @@ export function createDebugPanel(
     toggle();
   });
 
-  return { toggle, setOpen };
+  const updateCamera = (pos: THREE.Vector3, target: THREE.Vector3) => {
+    lastPos = [pos.x, pos.y, pos.z];
+    lastTarget = [target.x, target.y, target.z];
+    lastDist = pos.distanceTo(target);
+    if (!isOpen) return;
+    camPosEl.textContent = fmtVec(lastPos);
+    camTargetEl.textContent = fmtVec(lastTarget);
+    camDistEl.textContent = lastDist.toFixed(1);
+  };
+
+  return { toggle, setOpen, updateCamera };
 }
 
 function formatVal(v: number, step: number): string {
