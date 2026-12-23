@@ -42,7 +42,7 @@ import {
   type VisualSettings,
 } from "./types";
 
-export const OVERVIEW_POS = new THREE.Vector3(0, 20, 75);
+export const OVERVIEW_POS = new THREE.Vector3(-17, 46, -42);
 export const OVERVIEW_TARGET = new THREE.Vector3(0, 0, 0);
 export const INTRO_START_POS = new THREE.Vector3(0, 80, 240);
 
