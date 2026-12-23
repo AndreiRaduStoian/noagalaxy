@@ -62,7 +62,7 @@ export interface VisualSettings {
   exposure: number;
 }
 
-// Calibrated for 100k stars: preserves rich 24-constellation hues without additive whiteout
+// Default visual parameters for the 100k-star galaxy
 export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   sizeScale: 0.82,
   maxPointSize: 20,

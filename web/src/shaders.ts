@@ -43,7 +43,7 @@ void main() {
   vec3 starCol = aColor;
   float starAlpha = highlight > 0.5 ? 1.0 : aAlpha;
 
-  // True 3D foreground/background star occlusion + subtle interstellar reddening behind dense dust banks
+  // Attenuate stars behind dense dust clouds and apply mild reddening at cloud edges
   if (uDenseOcclusion > 0.01 && highlight < 0.5) {
     vec3 rayVec = position - cameraPosition;
     float starDist = length(rayVec);
@@ -78,7 +78,7 @@ void main() {
 
     float ext = 1.0 - transmit;
     starAlpha *= (1.0 - ext * 0.92);
-    // Real cosmic dust extinction: stars peering through dense wispy edges shift slightly warmer amber
+    // Warm tint for stars seen through cloud edges
     vec3 reddened = starCol * vec3(1.12, 0.72, 0.50);
     starCol = mix(starCol, reddened, smoothstep(0.14, 0.78, ext) * 0.62);
   }
@@ -500,7 +500,7 @@ void main() {
 }
 `;
 
-// Domain-warped constellation & bridge gas cloud billboards (vertex-culled + baked atlas lookup)
+// Constellation and bridge additive gas billboards (baked atlas + vertex culling)
 export const NEBULA_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aCloudPos;
 attribute vec3 aCloudColor;
@@ -526,7 +526,7 @@ void main() {
   float nearFade = smoothstep(7.5, 28.0, viewZ);
   float effAlpha = aCloudAlpha * nearFade * uNebulaOpacity;
 
-  // Vertex-stage cull: behind camera, inside near fade, dimmed out, or slider at 0 -> 0 fragments
+  // Cull behind camera, inside near-fade cutoff, or when faded out
   if (viewZ <= 7.5 || effAlpha < 0.002) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -588,7 +588,7 @@ void main() {
 }
 `;
 
-// Curved macro semantic bridges connecting related constellations in 1024-D embedding space
+// Curved bridge lines between related clusters
 export const BRIDGE_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aColor;
 attribute float aT;
@@ -624,7 +624,7 @@ void main() {
 }
 `;
 
-// Interactive radial filaments fanning out from a selected star + exploration breadcrumb trail
+// Neighbor filaments around the selected star + visited breadcrumb trail
 export const FILAMENT_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aColor;
 attribute float aT;
@@ -672,7 +672,7 @@ void main() {
 }
 `;
 
-// Drifting interstellar dust motes streaming gently along the 26 semantic bridge splines
+// Dust particles drifting along cluster bridge curves
 export const BRIDGE_DUST_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aP0;
 attribute vec3 aCtrl;
@@ -697,7 +697,7 @@ void main() {
   float u = 1.0 - t;
   vec3 spine = u * u * aP0 + 2.0 * u * t * aCtrl + t * t * aP1;
 
-  // Gentle breathing swirl around the bridge spine
+  // Slight swirl around the bridge curve
   float swirl = uTime * 0.25 + aT * 18.85;
   vec3 off = aOffset;
   off.x += sin(swirl) * 0.32;
@@ -707,7 +707,7 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
   float dist = max(-mvPosition.z, 1.0);
 
-  // Stay deliberately tinier and softer than clickable Noa stars
+  // Keep dust particles smaller and dimmer than clickable stars
   float px = clamp(aSize * uPixelRatio * (115.0 / dist), 1.0, 3.0 * uPixelRatio);
   gl_PointSize = px;
   gl_Position = projectionMatrix * mvPosition;
@@ -735,7 +735,7 @@ void main() {
 }
 `;
 
-// Rim-lit dark silicate asteroid & debris shards tumbling along semantic bridges & outer belt
+// Rim-lit rocky debris along bridges and outer belt
 export const ASTEROID_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aAstPos;
 attribute vec3 aAstScale;
@@ -796,12 +796,12 @@ void main() {
   vec3 N = normalize(vWorldNormal);
   vec3 V = normalize(cameraPosition - vWorldPos);
 
-  // Restrained warm key light from the (0, 0, 0) Origin Star — keep rock body dark volcanic slate
+  // Key light from origin, dark rocky base
   vec3 keyDir = normalize(-vWorldPos + vec3(0.001));
   float ndl = max(dot(N, keyDir), 0.0);
   float hemi = 0.5 + 0.5 * N.y;
 
-  // Sharp backlit Fresnel rim catching the bridge's constellation starlight
+  // Backlit Fresnel rim
   float rim = pow(1.0 - max(dot(N, V), 0.0), 3.1);
 
   vec3 rockBase = vec3(0.008, 0.010, 0.016);
@@ -814,7 +814,7 @@ void main() {
 }
 `;
 
-// Dark molecular absorption dust clouds (vertex-culled + baked atlas lookup)
+// Dark absorption dust billboards (NormalBlending, vertex-culled)
 export const DARK_CLOUD_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aCloudPos;
 attribute vec3 aCloudRim;
@@ -838,7 +838,7 @@ void main() {
   float nearFade = smoothstep(10.0, 32.0, viewZ);
   float effAlpha = aCloudAlpha * nearFade * uDarkOpacity;
 
-  // Vertex-stage cull: behind camera, inside dark rift, or slider at 0 -> 0 fragments
+  // Cull behind camera, inside near-fade, or when hidden
   if (viewZ <= 10.0 || effAlpha < 0.004) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -901,7 +901,7 @@ void main() {
 }
 `;
 
-// Sculpted dense semi-opaque colored cosmic dust banks (Carina / Pillars style) with directional self-shadowing
+// Dense semi-opaque colored dust clouds with 2-tap directional self-shadowing
 export const DENSE_CLOUD_VERTEX_SHADER = /* glsl */ `
 attribute vec3 aCloudPos;
 attribute vec3 aLightPos;
@@ -954,7 +954,7 @@ void main() {
   float ang = aCloudSeed * 6.28318 + uTime * spin;
   float c = cos(ang);
   float s = sin(ang);
-  // Subtle organic elongation so dust banks read as sculpted cosmic tendrils rather than round puffs
+  // Slightly elongate each billboard so clouds look asymmetric
   float stretch = 1.18 + fract(aCloudSeed * 37.9) * 0.42;
   vec2 shaped = vec2(position.x * stretch, position.y / sqrt(stretch));
   vec2 rot = vec2(shaped.x * c - shaped.y * s, shaped.x * s + shaped.y * c);
@@ -1017,7 +1017,7 @@ void main() {
   vec2 s1 = texture2D(uCloudAtlas, uvLight).ba;
   float fLight = mix(s1.x, s1.y, vMorph);
 
-  // Warp the radial envelope with FBM so cloud silhouettes shred organically (zero circular outlines)
+  // Warp radial falloff with FBM to break up circular edges
   float rWarped = clamp(r + (0.52 - f) * 0.58, 0.0, 1.0);
   float radial = pow(smoothstep(1.0, 0.02, rWarped), 1.75) * smoothstep(1.0, 0.72, r);
   float body = smoothstep(0.20, 0.80, f);
@@ -1026,20 +1026,20 @@ void main() {
 
   float thickness = smoothstep(0.10, 0.68, density);
 
-  // Directional self-shadowing: thick cores stay velvety dark; light-facing FBM ridges pick up moody hue
+  // Finite-difference self-shadowing along the projected light vector
   float ridgeSlope = clamp((f - fLight) * 4.5, -0.4, 1.0);
   float ridgeLight = clamp(0.32 + ridgeSlope * 0.75, 0.0, 1.0);
   float macroLight = clamp(0.38 + dot(vLocalPos, vLightLocal) * 0.52, 0.0, 1.0);
   float lit = mix(ridgeLight, macroLight, 0.40) * (0.30 + 0.70 * (1.0 - thickness * 0.68));
 
-  // Directional ionized ridge glint strictly on light-facing internal folds (no donut border ring)
+  // Highlight on light-facing internal ridge crests
   float facing = pow(clamp(dot(vLocalPos / max(r, 0.001), vLightLocal) * 0.5 + 0.5, 0.0, 1.0), 2.0);
   float ridgeCrest = smoothstep(0.02, 0.24, f - fLight) * smoothstep(0.06, 0.35, density) * (1.0 - thickness * 0.65);
   float rim = ridgeCrest * facing * (0.55 + 0.45 * vBacklight);
 
   vec3 col = mix(vShadowCol, vLitCol, lit) + vRimCol * rim * 0.42;
 
-  // Dense core smoothly obstructs 75-92% of background glow while outer plumes stay feathery and translucent
+  // High-opacity core with feathered outer edge
   float alpha = clamp(smoothstep(0.025, 0.74, density) * vEffAlpha, 0.0, 0.92);
   if (alpha < 0.005) discard;
   gl_FragColor = vec4(col, alpha);

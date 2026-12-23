@@ -27,7 +27,6 @@ export interface GalaxyUI {
   setCount(visible: number, total: number, suffix?: string): void;
   setActiveCluster(topicId: number | null): void;
   setSearchMeta(matchCount: number | null): void;
-  setOverlaysVisible(visible: boolean): void;
   showTooltip(x: number, y: number, target: TooltipTarget, clusterMap: Map<number, Cluster>): void;
   hideTooltip(): void;
   showStarCard(star: Star | null, cluster: Cluster | undefined, fallbackTopicId?: number): void;
@@ -47,7 +46,7 @@ export interface GalaxyUI {
   hidePreloader(): void;
 }
 
-export function escapeHtml(text: string): string {
+function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -56,11 +55,11 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-export function highlightNoa(snippet: string): string {
+function highlightNoa(snippet: string): string {
   return escapeHtml(snippet).replace(/\bNoa\b/gi, '<mark class="noa-hl">$&</mark>');
 }
 
-export function safeHttpUrl(raw: string): string | null {
+function safeHttpUrl(raw: string): string | null {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
@@ -483,13 +482,6 @@ export function createUI(
         searchCount.textContent = `${matchCount.toLocaleString()}`;
         searchCount.classList.add("is-visible");
       }
-    },
-
-    setOverlaysVisible(visible) {
-      overlaysVisible = visible;
-      overlaysBtn.classList.toggle("is-active", visible);
-      overlaysBtn.setAttribute("aria-pressed", String(visible));
-      labelsLayer.classList.toggle("is-hidden", !visible);
     },
 
     showTooltip(x, y, target, clusterMap) {

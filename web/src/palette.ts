@@ -2,7 +2,7 @@ import type { Cluster } from "./types";
 
 export const UNASSIGNED_COLOR = "#7b8db0";
 
-// 24 distinct, harmonious celestial astrophotography hues (no harsh primaries)
+// 24-color palette for clusters
 export const CELESTIAL_PALETTE = [
   "#f3d598", // 0  warm gold
   "#9ad6eb", // 1  ice cyan
@@ -30,22 +30,16 @@ export const CELESTIAL_PALETTE = [
   "#f0ccad", // 23 sunlit sand
 ];
 
-// Optional human-readable names per topic_id (falls back to formatted keywords if omitted)
-export const CLUSTER_NAME_OVERRIDES: Record<number, string> = {};
-
 export function getTopicColor(topicId: number): string {
   if (topicId < 0) return UNASSIGNED_COLOR;
   return CELESTIAL_PALETTE[topicId % CELESTIAL_PALETTE.length];
 }
 
 export function getClusterDisplayName(cluster: Cluster): string {
-  const override = CLUSTER_NAME_OVERRIDES[cluster.topic_id];
-  if (override) return override;
   const trimmed = cluster.label.trim();
   if (!trimmed) return `Constellation ${cluster.topic_id + 1}`;
-  // Curated display names contain no commas — preserve exact capitalization (e.g. "Planet of the Apes")
   if (!trimmed.includes(",")) return trimmed;
-  // Legacy fallback for comma-separated c-TF-IDF keyword labels
+  // Fallback for legacy comma-separated keyword labels
   const words = trimmed
     .split(",")
     .map((s) => s.trim())

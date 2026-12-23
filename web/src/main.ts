@@ -1,5 +1,5 @@
 import "./style.css";
-import { createDebugPanel } from "./debug";
+import type { DebugPanel } from "./debug";
 import { createGalaxyScene, getOverviewPos, OVERVIEW_TARGET } from "./scene";
 import type { Cluster, GalaxyData, PickResult, Star } from "./types";
 import { createPreloader, createUI } from "./ui";
@@ -156,13 +156,18 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  // Single reusable typed mask — zero allocations per keystroke
+  // Reusable mask to avoid allocating per search keystroke
   const filterMask = new Uint8Array(starCount);
 
   const scene = createGalaxyScene(app, data);
   const canvas = scene.renderer.domElement;
 
-  const debugPanel = createDebugPanel(app, (settings) => scene.setVisualSettings(settings));
+  let debugPanel: DebugPanel | null = null;
+  if (import.meta.env.DEV) {
+    import("./debug").then(({ createDebugPanel }) => {
+      debugPanel = createDebugPanel(app, (settings) => scene.setVisualSettings(settings));
+    });
+  }
 
   let activeTopicId: number | null = null;
   let searchQuery = "";
@@ -527,7 +532,7 @@ async function bootstrap(): Promise<void> {
     syncMobileViewOffset();
   });
 
-  // Gentle intro camera glide immediately after ~1.4 MB binary boot
+  // Intro camera glide after binary metadata loads
   ui.hidePreloader();
   scene.flyTo(getOverviewPos(viewportW / Math.max(viewportH, 1)), OVERVIEW_TARGET, 2000);
 
@@ -537,7 +542,7 @@ async function bootstrap(): Promise<void> {
     const elapsedSec = (nowMs - startMs) * 0.001;
     scene.update(elapsedSec, nowMs);
     scene.render();
-    debugPanel.updateCamera(scene.camera.position, scene.controls.target);
+    debugPanel?.updateCamera(scene.camera.position, scene.controls.target);
     ui.updateClusterLabels(scene.camera, viewportW, viewportH, activeTopicId, selectedStarIdx >= 0);
   };
   requestAnimationFrame(animate);

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { ServerResponse } from "node:http";
 import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 
@@ -58,7 +59,7 @@ function galaxyDataPlugin(): Plugin {
   const dataDir = resolveGalaxyDir();
   const relDir = path.relative(path.resolve(__dirname, ".."), dataDir);
 
-  const serveMiddleware = (reqUrl: string | undefined, res: any, next: () => void) => {
+  const serveMiddleware = (reqUrl: string | undefined, res: ServerResponse, next: () => void) => {
     const cleanUrl = (reqUrl ?? "").split("?")[0];
     if (!cleanUrl.startsWith("/data/")) return next();
     const name = cleanUrl.slice("/data/".length);

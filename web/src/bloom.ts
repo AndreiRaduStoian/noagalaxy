@@ -57,7 +57,7 @@ void main() {
 }
 `;
 
-// 13-tap Jimenez (SIGGRAPH 2014) isotropic downsample — smooth & zero square ringing
+// 13-tap Jimenez (SIGGRAPH 2014) isotropic downsample to avoid square separable ringing
 const DOWNSAMPLE_FRAG = /* glsl */ `
 uniform sampler2D tDiffuse;
 uniform vec2 uTexelSize;
@@ -92,7 +92,7 @@ void main() {
 }
 `;
 
-// 9-tap 3x3 tent upsample — iterated across mips converges to a true circular Gaussian
+// 9-tap 3x3 tent upsample; iterated across mips this approximates a circular Gaussian
 const UPSAMPLE_FRAG = /* glsl */ `
 uniform sampler2D tDiffuse;
 uniform vec2 uTexelSize;

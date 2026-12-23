@@ -44,7 +44,7 @@ import {
 
 export const OVERVIEW_POS = new THREE.Vector3(-17, 46, -42);
 export const OVERVIEW_TARGET = new THREE.Vector3(0, 0, 0);
-export const INTRO_START_POS = new THREE.Vector3(0, 80, 240);
+const INTRO_START_POS = new THREE.Vector3(0, 80, 240);
 
 export function getOverviewPos(aspect: number): THREE.Vector3 {
   const pull = aspect < 0.9 ? THREE.MathUtils.clamp(0.9 / Math.max(aspect, 0.42), 1, 1.55) : 1;
@@ -72,7 +72,6 @@ export interface GalaxyScene {
   flyToCluster(cluster: Cluster): void;
   flyToOrigin(): void;
   resetCamera(): void;
-  cancelFlight(): void;
   pick(ndcX: number, ndcY: number): PickResult;
   setHovered(result: PickResult): void;
   setSelectedIndex(index: number, visited?: Set<number>): void;
@@ -318,7 +317,7 @@ function buildNebulaClouds(
   };
 } {
   const rand = mulberry32(90210);
-  const { count, positions, topicIds, topicScores, clusters } = data;
+  const { count, positions, topicIds, clusters } = data;
 
   const cloudPos: number[] = [];
   const cloudCol: number[] = [];
@@ -344,7 +343,6 @@ function buildNebulaClouds(
   ) => {
     primary.set(baseHex);
     primary.getHSL(hsl);
-    // Rich astrophotography saturation at restrained luminance so clouds don't wash out stars
     primary.setHSL(hsl.h, Math.min(1, hsl.s * 1.28 + 0.08), hsl.l * 0.62);
     accent.setHSL((hsl.h + hueShift + 1) % 1, Math.min(1, hsl.s * 1.35 + 0.12), hsl.l * 0.42);
 
@@ -362,13 +360,13 @@ function buildNebulaClouds(
     const hex = getTopicColor(cluster.topic_id);
     const hueShift = cluster.topic_id % 2 === 0 ? 0.075 : -0.075;
 
-    const members: { idx: number; dist: number; score: number }[] = [];
+    const members: { idx: number; dist: number }[] = [];
     for (let i = 0; i < count; i++) {
       if (topicIds[i] !== cluster.topic_id) continue;
       const dx = positions[i * 3] - cluster.x;
       const dy = positions[i * 3 + 1] - cluster.y;
       const dz = positions[i * 3 + 2] - cluster.z;
-      members.push({ idx: i, dist: Math.hypot(dx, dy, dz), score: topicScores[i] });
+      members.push({ idx: i, dist: Math.hypot(dx, dy, dz) });
     }
     if (members.length === 0) continue;
 
@@ -377,7 +375,7 @@ function buildNebulaClouds(
     const coreMembers = members.filter((m) => m.dist <= Math.max(medianR * 1.55, 8));
     const spread = THREE.MathUtils.clamp(medianR, 7, 24);
 
-    // 2 soft atmospheric heart clouds around the constellation centroid
+    // Core clouds near the cluster centroid
     for (let c = 0; c < 2; c++) {
       pushPuff(
         cluster.x + (rand() - 0.5) * spread * 0.5,
@@ -391,7 +389,7 @@ function buildNebulaClouds(
       );
     }
 
-    // Sub-cluster filament clouds distributed across member stars via farthest-point picks
+    // Sub-cluster clouds spread via farthest-point sampling
     const subCount = THREE.MathUtils.clamp(Math.round(Math.sqrt(cluster.count) * 0.45), 4, 11);
     const anchors: number[] = [];
     const pool = coreMembers.length > 0 ? coreMembers : members;
@@ -439,7 +437,7 @@ function buildNebulaClouds(
     }
   }
 
-  // Soft warm rose-gold & deep indigo gas wisps cradling the (0, 0, 0) galactic core
+  // Background wisps around the origin
   const coreHexes = ["#d98fa8", "#c99b7d", "#6d74b8"];
   for (let i = 0; i < 10; i++) {
     const ang = (i / 10) * Math.PI * 2 + rand() * 0.4;
@@ -545,7 +543,7 @@ function computeBridgeArcs(data: GalaxyData): BridgeArc[] {
     }
   }
 
-  // Graceful fallback for legacy snapshots without precomputed 1024-D links: 3D Prim's MST
+  // Fallback for snapshots without precomputed embedding links: 3D Prim MST
   if (raw.length === 0 && validClusters.length >= 2) {
     const n = validClusters.length;
     const inTree = new Uint8Array(n);
@@ -583,7 +581,7 @@ function computeBridgeArcs(data: GalaxyData): BridgeArc[] {
     const dist = p0.distanceTo(p1);
     mid.addVectors(p0, p1).multiplyScalar(0.5);
 
-    // Subtle outward + upward bow so cosmic bridges sweep organically through galactic space
+    // Bow the midpoint slightly outward and up
     lift.copy(mid);
     if (lift.lengthSq() < 1) lift.set(0, 1, 0);
     lift.normalize();
@@ -712,7 +710,7 @@ function buildMacroBridges(arcs: BridgeArc[]): MacroBridgeLayer {
   };
 }
 
-// Ionized nebula gas rivers tracing the 26 curved 1024-D semantic bridges
+// Additive gas puffs distributed along cluster bridge curves
 function buildBridgeGasClouds(
   arcs: BridgeArc[],
   cloudAtlas: THREE.Texture,
@@ -745,7 +743,6 @@ function buildBridgeGasClouds(
   const hsl = { h: 0, s: 0, l: 0 };
 
   for (const arc of arcs) {
-    // Stronger semantic bridges form richer, denser gas rivers; long outer bridges still stay visibly connected
     const puffs = THREE.MathUtils.clamp(Math.round(arc.dist / 5.2) + Math.round(arc.weight * 4), 6, 14);
     for (let i = 0; i < puffs; i++) {
       const baseT = 0.1 + ((i + 0.5) / puffs) * 0.8;
@@ -828,7 +825,7 @@ function buildBridgeGasClouds(
   };
 }
 
-// Shimmering sub-bloom interstellar dust motes streaming slowly along each semantic bridge
+// Drifting dust particles along bridge curves
 function buildBridgeDust(
   arcs: BridgeArc[],
   pixelRatio: number,
@@ -949,7 +946,7 @@ function buildBridgeDust(
   return { points, alphaAttr, baseAlphas, topicsA, topicsB, uniforms };
 }
 
-// Faceted rim-lit silicate asteroid shards tumbling along semantic bridges & sparse outer belt
+// Instanced rocky debris along bridges and in an outer ring
 function buildAsteroidBelt(arcs: BridgeArc[]): {
   mesh: THREE.Mesh;
   alphaAttr: THREE.InstancedBufferAttribute;
@@ -963,7 +960,7 @@ function buildAsteroidBelt(arcs: BridgeArc[]): {
 } {
   const rand = mulberry32(6161);
 
-  // Build one craggy multi-faceted silicate rock geometry (80 triangles, organic silhouette)
+  // Perturbed icosahedron (80 flat-shaded triangles)
   const baseRock = new THREE.IcosahedronGeometry(1, 1);
   const posAttr = baseRock.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < posAttr.count; i++) {
@@ -1020,7 +1017,7 @@ function buildAsteroidBelt(arcs: BridgeArc[]): {
     topicsB.push(tB);
   };
 
-  // Debris streams drifting along the 26 curved semantic bridges (kept delicate in scale)
+  // Bridge debris
   for (const arc of arcs) {
     const nRocks = 8 + Math.round(arc.weight * 14);
     const spread = THREE.MathUtils.clamp(arc.dist * 0.15, 2.8, 7.8);
@@ -1037,7 +1034,7 @@ function buildAsteroidBelt(arcs: BridgeArc[]): {
     }
   }
 
-  // Sparse outer asteroid belt ringing the galactic rim for rich depth parallax
+  // Outer debris ring
   const outerTint = new THREE.Color("#9ab0d4");
   for (let i = 0; i < 120; i++) {
     const ang = rand() * Math.PI * 2;
@@ -1090,7 +1087,7 @@ function buildAsteroidBelt(arcs: BridgeArc[]): {
   };
 }
 
-// Dark molecular absorption clouds (Horsehead / Coal Sack rifts carving contrast into glowing gas)
+// Dark absorption clouds (NormalBlending) for contrast behind the starfield
 function buildDarkDustClouds(
   data: GalaxyData,
   arcs: BridgeArc[],
@@ -1122,7 +1119,7 @@ function buildDarkDustClouds(
     cloudSeed.push(rand());
   };
 
-  // 1. Dark dust lanes weaving along the flanks of constellation nebulae for dramatic relief
+  // Dark clouds flanking cluster cores
   for (const c of data.clusters) {
     if (c.topic_id < 0) continue;
     rim.set(getTopicColor(c.topic_id));
@@ -1141,7 +1138,7 @@ function buildDarkDustClouds(
     }
   }
 
-  // 2. Dark molecular filaments flanking the stronger semantic bridges
+  // Dark clouds flanking strong bridges
   for (const arc of arcs) {
     if (arc.weight < 0.22) continue;
     const count = arc.weight > 0.55 ? 2 : 1;
@@ -1162,7 +1159,7 @@ function buildDarkDustClouds(
     }
   }
 
-  // 3. Broad deep-space dark dust rifts drifting across the galactic mid-plane
+  // Broad mid-plane dark clouds
   const neutralRim = new THREE.Color("#5a6c94");
   for (let i = 0; i < 24; i++) {
     const ang = rand() * Math.PI * 2;
@@ -1232,8 +1229,8 @@ interface DenseCloudLayer {
   syncStarOcclusion(): void;
 }
 
-// Sculpted semi-opaque colored cosmic dust banks & Bok globules (Carina / Pillars style)
-// Physically obstruct nebulae behind them and pair 1-to-1 with 3D star extinction & reddening
+// Dense semi-opaque colored dust clouds that block background nebulae
+// and pair with ray-sphere star occlusion in STAR_VERTEX_SHADER
 function buildDenseClouds(
   data: GalaxyData,
   arcs: BridgeArc[],
@@ -1275,12 +1272,10 @@ function buildDenseClouds(
     baseCol.getHSL(hsl);
 
     if (isBokGlobule) {
-      // Ink-dark velvety absorption knot with faint moody outer dust scatter
       shadowCol.setHSL(hsl.h, Math.min(1, hsl.s * 0.85 + 0.05), 0.009);
       litCol.setHSL(hsl.h, Math.min(1, hsl.s * 1.0 + 0.05), 0.034);
       rimCol.setHSL((hsl.h + 0.02) % 1, Math.min(1, hsl.s * 1.05), 0.24).lerp(warmChampagne, 0.2);
     } else {
-      // Deep velvety colored cosmic dust bank (Carina / JWST palette): moody & rich, never bright paint
       shadowCol.setHSL(hsl.h, Math.min(1, hsl.s * 1.18 + 0.06), 0.015);
       litCol.setHSL(hsl.h, Math.min(1, hsl.s * 1.15 + 0.06), 0.072);
       rimCol.setHSL((hsl.h + 0.03) % 1, Math.min(1, hsl.s * 1.08 + 0.05), 0.36).lerp(warmChampagne, 0.22);
@@ -1297,8 +1292,7 @@ function buildDenseClouds(
     cloudTopics.push(topicId);
   };
 
-  // 1. 16 constellation-colored sculpted dust banks hugging the flanks of the 12 richest constellations
-  //    (top 4 get a 2-puff overlapping sculpted dust tendril; next 8 get 1 rich colored dust bank)
+  // 16 cluster-tinted clouds flanking the 12 largest clusters (top 4 get 2 overlapping puffs)
   const ranked = data.clusters
     .filter((c) => c.topic_id >= 0)
     .sort((a, b) => b.count - a.count);
@@ -1336,7 +1330,7 @@ function buildDenseClouds(
     }
   }
 
-  // 2. 5 darker Bok-globule knots carved along the flanks of the strongest semantic bridges
+  // 5 darker clouds flanking the strongest bridges
   const strongArcs = [...arcs].sort((a, b) => b.weight - a.weight);
   const pt = new THREE.Vector3();
   const mixCol = new THREE.Color();
@@ -1365,7 +1359,7 @@ function buildDenseClouds(
     );
   }
 
-  // 3. 3 mid-foreground sculpted colored dust banks for rich 3D parallax occlusion while orbiting
+  // 3 midground clouds for parallax occlusion while orbiting
   const parallaxPalettes = ["#7c4c76", "#3d7080", "#875349"];
   for (let i = 0; i < 3; i++) {
     const ang = (i / 3) * Math.PI * 2 + 0.55 + (rand() - 0.5) * 0.35;
@@ -1598,12 +1592,12 @@ function buildStarFilaments(data: GalaxyData): StarFilamentLayer {
     for (let i = 0; i < nCount; i++) {
       const nb = neighbors[i];
       c1.set(getTopicColor(data.topicIds[nb]));
-      // Filament #0 leads to the primary "Next nearby star" target — brightest
+      // Filament 0 points to the primary "Next nearby star" target
       const alpha = i === 0 ? 0.84 : Math.max(0.32, 0.62 - (i - 1) * 0.075);
       v = writeArc(v, starId, nb, NEIGHBOR_SEGS, c0, c1, alpha, 0, 0.09);
     }
 
-    // Subtle exploration breadcrumb trail connecting previously stepped stars
+    // Breadcrumb trail along recently visited stars
     const segCount = Math.min(Math.max(0, trail.length - 1), MAX_TRAIL_SEGS);
     const startOffset = trail.length - 1 - segCount;
     for (let i = 0; i < segCount; i++) {
@@ -1680,16 +1674,16 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   controls.maxDistance = initAspect < 0.9 ? 360 : 280;
   controls.target.copy(OVERVIEW_TARGET);
 
-  // Layer 1: Pre-baked deep-space cosmic skybox cubemap (1024 on desktop, 512 on compact screens)
+  // Pre-baked skybox cubemap (1024 on desktop, 512 on compact viewports)
   const skyCubeSize = Math.max(viewW, viewH) * pixelRatio >= 1600 ? 1024 : 512;
   const cosmicSky = buildCosmicSky(renderer, skyCubeSize);
   scene.add(cosmicSky.mesh);
 
-  // Layer 2: Distant deep-field background stars + gentle mid-disc dust motes
+  // Background stars and mid-disc dust
   const bgStars = buildBackgroundStars(pixelRatio);
   scene.add(bgStars.points);
 
-  // Layer 3: Constellation gas clouds + cosmic bridge rivers + dark molecular dust clouds + asteroids
+  // Cloud layers, bridge particles, and debris
   const cloudAtlas = bakeCloudAtlas(renderer);
   const bridgeArcs = computeBridgeArcs(data);
 
@@ -1711,14 +1705,15 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
   const asteroids = buildAsteroidBelt(bridgeArcs);
   scene.add(asteroids.mesh);
 
-  // Layer 4: Optional drawn bridge lines (0 by default) + interactive star filaments on selection
+  // Optional bridge lines (hidden by default) and selection filaments
   const bridges = buildMacroBridges(bridgeArcs);
+  bridges.lines.visible = DEFAULT_VISUAL_SETTINGS.lineOpacity > 0.001;
   scene.add(bridges.lines);
 
   const filaments = buildStarFilaments(data);
   scene.add(filaments.lines);
 
-  // Layer 5: Single-draw-call Noa starfield + 2-level CSR 3D spatial index
+  // Starfield points and 3D spatial index
   const { count, topicIds, topicScores } = data;
   const spatial = createSpatialIndex(data.positions);
   const colors = new Float32Array(count * 3);
@@ -2067,8 +2062,11 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     denseClouds.syncStarOcclusion();
   };
 
+  let overlaysEnabled = true;
+
   const setConstellationsVisible = (visible: boolean) => {
-    bridges.lines.visible = visible;
+    overlaysEnabled = visible;
+    bridges.lines.visible = visible && baseLineOpacity > 0.001;
   };
 
   const setVisualSettings = (s: VisualSettings) => {
@@ -2103,6 +2101,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     bgStars.uniforms.uBgOpacity.value = s.bgStarsOpacity;
     baseLineOpacity = s.lineOpacity;
     bridges.uniforms.uOpacity.value = baseLineOpacity * bridgeDimFactor;
+    bridges.lines.visible = overlaysEnabled && baseLineOpacity > 0.001;
 
     renderer.toneMappingExposure = s.exposure;
   };
@@ -2129,7 +2128,7 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     filaments.uniforms.uTime.value = elapsedSec;
     originUniforms.uHovered.value += (originHoveredTarget - originUniforms.uHovered.value) * 0.14;
 
-    // Smoothly blossom interactive star filaments on selection and step macro bridges back
+    // Fade selection filaments in/out and dim macro bridges while a star is focused
     filaments.uniforms.uFade.value += (filamentFadeTarget - filaments.uniforms.uFade.value) * 0.11;
     if (filamentFadeTarget === 0 && filaments.uniforms.uFade.value < 0.005) {
       filaments.uniforms.uFade.value = 0;
@@ -2203,7 +2202,6 @@ export function createGalaxyScene(container: HTMLElement, data: GalaxyData): Gal
     flyToCluster,
     flyToOrigin,
     resetCamera,
-    cancelFlight,
     pick,
     setHovered,
     setSelectedIndex,
