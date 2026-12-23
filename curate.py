@@ -368,7 +368,7 @@ def seeded_e5_cluster(
     return labels, centers, csims, top1, margin, names
 
 
-def ctfidf_labels(df: pl.DataFrame, topic_ids: np.ndarray, k: int) -> tuple[list[str], list[str]]:
+def ctfidf_labels(df: pl.DataFrame, topic_ids: np.ndarray, k: int) -> list[str]:
     has_title = "title" in df.columns
     titles = df["title"].to_list() if has_title else [""] * len(df)
     snippets = df["snippet"].to_list()
@@ -391,13 +391,12 @@ def ctfidf_labels(df: pl.DataFrame, topic_ids: np.ndarray, k: int) -> tuple[list
     tf = vec.fit_transform(class_docs).toarray().astype(np.float64)
     terms = vec.get_feature_names_out()
 
-    # BERTopic class-based TF-IDF: tf_tc * log(1 + avg_words_per_class / tf_t)
+    # Class-based TF-IDF: tf_tc * log(1 + avg_words_per_class / tf_t)
     tf_sum = tf.sum(axis=0)
     avg_len = max(float(tf.sum(axis=1).mean()), 1.0)
     idf = np.log1p(avg_len / np.maximum(tf_sum, 1.0))
     scores = tf * idf
 
-    top5: list[str] = []
     top8: list[str] = []
     for t in range(k):
         order = np.argsort(scores[t])[::-1]
@@ -409,9 +408,8 @@ def ctfidf_labels(df: pl.DataFrame, topic_ids: np.ndarray, k: int) -> tuple[list
             picked.append(term)
             if len(picked) == 8:
                 break
-        top5.append(", ".join(picked[:5]) if picked else f"topic {t}")
         top8.append(", ".join(picked[:8]) if picked else f"topic {t}")
-    return top5, top8
+    return top8
 
 
 def main() -> None:
@@ -448,7 +446,7 @@ def main() -> None:
     topic_score = np.where(unassigned, 0.0, probs[np.arange(len(df)), safe_idx]).astype(np.float32)
     topic_weights = np.where(unassigned[:, None], 0.0, probs).astype(np.float32)
 
-    _, top8_labels = ctfidf_labels(df, topic_ids, k)
+    top8_labels = ctfidf_labels(df, topic_ids, k)
     topic_terms = ["unassigned" if t < 0 else names[int(t)] for t in topic_ids]
 
     enriched = df.with_columns(

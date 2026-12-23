@@ -29,6 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-weight", type=float, default=0.25)
     parser.add_argument("--squash-y", type=float, default=0.55)
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    parser.add_argument("--seed", type=int, default=None, help="Optional UMAP random seed (single-threaded)")
     return parser.parse_args()
 
 
@@ -157,7 +158,7 @@ def main() -> None:
         min_dist=0.25,
         spread=1.5,
         target_weight=args.target_weight,
-        # random_state=42,
+        random_state=args.seed,
         compatibility_layout=True,
     )
     raw_coords = reducer.fit_transform(emb, y=topic_ids)

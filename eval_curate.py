@@ -241,7 +241,7 @@ def print_cluster_table(
     if k == 0:
         print(f"\n=== {title}: 0 clusters ===")
         return []
-    _, top8 = ctfidf_labels(df, labels, k)
+    top8 = ctfidf_labels(df, labels, k)
     langs = df["lang"].fill_null("").to_list()
     commas = (df["snippet"].fill_null("").str.count_matches(",") >= 6).to_numpy()
 
@@ -352,7 +352,7 @@ def main() -> None:
         t0 = time.perf_counter()
         labels, centers, top1, margin = run_strategy_a(emb, args.topics, args.stardust, seed=42)
         dt = time.perf_counter() - t0
-        # 3-seed stability (ARI on assigned overlap)
+        # 2-seed stability (ARI on assigned overlap)
         alt_labels, _, _, _ = run_strategy_a(emb, args.topics, args.stardust, seed=99)
         both = (labels >= 0) & (alt_labels >= 0)
         ari = float(adjusted_rand_score(labels[both], alt_labels[both])) if np.any(both) else 0.0

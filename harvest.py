@@ -21,8 +21,7 @@ SNIPPET_LEN = 240
 FINEWEB_SUBSET = "sample/10BT"
 FINEWEB2_LANGS: list[str] = ["nld_Latn"]
 
-entry = str(len(list(Path("data/candidates/").glob("*.parquet"))))
-OUT_PATH = Path("data/candidates/" + entry + "_candidates.parquet")
+CANDIDATES_DIR = Path("data/candidates")
 
 NOA_RE = re.compile(r"\bNoa\b")
 SENT_END_RE = re.compile(r"[.!?](?:\s|$)")
@@ -30,8 +29,19 @@ SENT_END_RE = re.compile(r"[.!?](?:\s|$)")
 SHARD_QUERY = """
 SELECT url, text, language, date
 FROM read_parquet(?)
-WHERE contains(text, 'Noa')
+WHERE contains(text, 'Noa') AND regexp_matches(text, '\\bNoa\\b')
 """
+
+
+def next_out_path() -> Path:
+    CANDIDATES_DIR.mkdir(parents=True, exist_ok=True)
+    nums = [
+        int(p.name.split("_", 1)[0])
+        for p in CANDIDATES_DIR.glob("*_candidates.parquet")
+        if p.name.split("_", 1)[0].isdigit()
+    ]
+    next_id = max(nums) + 1 if nums else len(list(CANDIDATES_DIR.glob("*.parquet")))
+    return CANDIDATES_DIR / f"{next_id}_candidates.parquet"
 
 
 def extract_domain(url: str) -> str:
@@ -180,9 +190,10 @@ def main() -> None:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(rows, schema=["url", "domain", "lang", "date", "snippet"]).write_parquet(OUT_PATH)
-    print(f"Wrote {len(rows):,} candidates to {OUT_PATH}")
+    out_path = next_out_path()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows, schema=["url", "domain", "lang", "date", "snippet"]).write_parquet(out_path)
+    print(f"Wrote {len(rows):,} candidates to {out_path}")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import html
 from pathlib import Path
@@ -7,18 +8,8 @@ from urllib.parse import urlparse
 import aiohttp
 import polars as pl
 
-candidate_entries = list(str(e).split("/")[-1].split("_")[0] for e in Path("data/candidates/").glob("*.parquet"))
-verified_entries = list(str(e).split("/")[-1].split("_")[0] for e in Path("data/verified/").glob("*.parquet"))
-to_verify = [e for e in candidate_entries if e not in verified_entries]
-if not to_verify:
-    print("No new candidate files to verify. Exiting.")
-    exit(0)
-
-# IN_PATH = Path("data/candidates/" + to_verify[0] + "_candidates.parquet")
-# OUT_PATH = Path("data/verified/" + to_verify[0] + "_verified.parquet")
-IN_PATH = Path("data/candidates/allrows.parquet")
-OUT_PATH = Path("data/verified/allrows_verified.parquet")
-
+CANDIDATES_DIR = Path("data/candidates")
+VERIFIED_DIR = Path("data/verified")
 
 CONCURRENCY = 100
 MAX_BYTES = 32_768
@@ -116,9 +107,13 @@ async def check_row(
             return None
 
 
-async def verify_all(rows: list[dict[str, str]]) -> list[dict[str, str]]:
-    sem = asyncio.Semaphore(CONCURRENCY)
-    connector = aiohttp.TCPConnector(limit=CONCURRENCY, limit_per_host=4, ttl_dns_cache=300)
+async def verify_all(
+    rows: list[dict[str, str]],
+    out_path: Path,
+    concurrency: int = CONCURRENCY,
+) -> list[dict[str, str]]:
+    sem = asyncio.Semaphore(concurrency)
+    connector = aiohttp.TCPConnector(limit=concurrency, limit_per_host=4, ttl_dns_cache=300)
     live: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     total = len(rows)
@@ -136,20 +131,60 @@ async def verify_all(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                 print(f"\rChecked {done:,}/{total:,} | live: {len(live):,} ({pct:.1f}%)", end="", flush=True)
 
             if done % CHECKPOINT_EVERY == 0:
-                save_parquet(live, OUT_PATH)
+                save_parquet(live, out_path)
 
     print()
     return live
 
 
-def main() -> None:
-    rows = pl.read_parquet(IN_PATH).to_dicts()
-    if not rows:
-        raise RuntimeError(f"No rows found in {IN_PATH}")
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Verify candidate URLs are live HTML pages.")
+    parser.add_argument(
+        "input_parquet",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Candidate parquet file (default: next unverified file in data/candidates/)",
+    )
+    parser.add_argument("--out", type=Path, default=None, help="Output parquet path")
+    parser.add_argument("--concurrency", type=int, default=CONCURRENCY)
+    return parser.parse_args()
 
-    live = asyncio.run(verify_all(rows))
-    save_parquet(live, OUT_PATH)
-    print(f"Wrote {len(live):,} verified pages to {OUT_PATH}")
+
+def resolve_paths(input_arg: Path | None, out_arg: Path | None) -> tuple[Path, Path] | None:
+    if input_arg is not None:
+        in_path = input_arg
+        stem = in_path.stem.removesuffix("_candidates")
+        out_path = out_arg or (VERIFIED_DIR / f"{stem}_verified.parquet")
+        return in_path, out_path
+
+    verified_stems = {
+        p.stem.removesuffix("_verified") for p in VERIFIED_DIR.glob("*.parquet")
+    }
+    for cand in sorted(CANDIDATES_DIR.glob("*.parquet")):
+        stem = cand.stem.removesuffix("_candidates")
+        if stem not in verified_stems:
+            out_path = out_arg or (VERIFIED_DIR / f"{stem}_verified.parquet")
+            return cand, out_path
+    return None
+
+
+def main() -> None:
+    args = parse_args()
+    resolved = resolve_paths(args.input_parquet, args.out)
+    if resolved is None:
+        print("No unverified candidate files found in data/candidates/.")
+        return
+
+    in_path, out_path = resolved
+    rows = pl.read_parquet(in_path).to_dicts()
+    if not rows:
+        raise RuntimeError(f"No rows found in {in_path}")
+
+    print(f"Verifying {len(rows):,} candidates from {in_path} -> {out_path}")
+    live = asyncio.run(verify_all(rows, out_path, concurrency=args.concurrency))
+    save_parquet(live, out_path)
+    print(f"Wrote {len(live):,} verified pages to {out_path}")
 
 
 if __name__ == "__main__":
