@@ -32,3 +32,6 @@ Thumbs.db
 
 # Deployment
 web/.wrangler/
+
+# Local screen recordings
+*.webm

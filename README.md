@@ -2,7 +2,11 @@
 
 An interactive 3D star map of ~100,000 live web pages that mention the name **Noa** across English, Dutch, Spanish, French, and German. Each star is a real page grouped into 24 topic constellations, with a hidden personal note sitting at `(0, 0, 0)`.
 
-I originally built this as a gift for my girlfriend, and ended up treating it as an excuse to build the whole thing from scratch: scraping and verifying web-crawl shards in Python, clustering multilingual text with dense embeddings, laying everything out in 3D with UMAP, and writing custom Three.js/GLSL shaders so 100k stars and layered volumetric-looking clouds run smoothly at 4K.
+I built the whole thing from scratch: scraping and verifying web-crawl shards in Python, clustering multilingual text with dense embeddings, laying everything out in 3D with UMAP, and writing custom Three.js/GLSL shaders so 100k stars and layered volumetric-looking clouds run smoothly at 4K.
+
+Find it at https://mijnnoa.com
+
+![Noa 3D galaxy demo](demo.webp)
 
 ## How the pipeline fits together
 
