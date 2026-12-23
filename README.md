@@ -6,7 +6,7 @@ I built the whole thing from scratch: scraping and verifying web-crawl shards in
 
 Find it at https://mijnnoa.com
 
-![Noa 3D galaxy demo](demo.webp)
+[![Noa 3D galaxy demo](demo.webp)](https://github.com/user-attachments/assets/75c40955-6ac3-484d-890f-4bb9305b8351)
 
 ## How the pipeline fits together
 
